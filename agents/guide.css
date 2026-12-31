@@ -1,0 +1,15 @@
+:root { color-scheme: dark; --muted: #a9bfbf; --line: #365059; --code: #0b141a; --accent: #7cc4bb; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #101c26; color: #edf0e8; font: 16px/1.6 system-ui, -apple-system, "PingFang SC", sans-serif; }
+main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+h1 { line-height: 1.2; }
+h2 { margin-top: 2.2rem; }
+a { color: var(--accent); }
+code, pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .9em; }
+code { padding: .1em .3em; border-radius: .3em; background: var(--code); overflow-wrap: anywhere; }
+pre { padding: .9rem 1rem; border-radius: .6rem; background: var(--code); overflow-x: auto; }
+pre code { padding: 0; background: none; overflow-wrap: normal; }
+table { width: 100%; border-collapse: collapse; font-size: .95em; }
+th, td { padding: .45rem .5rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.muted { color: var(--muted); }
+.zh { padding: .2rem 1rem; border: 1px solid var(--line); border-radius: .6rem; }
