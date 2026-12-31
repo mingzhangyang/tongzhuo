@@ -1,4 +1,4 @@
-import type { FoghornView } from '../../shared/foghorn';
+import { SEALS, type FoghornView, type Seal } from '../../shared/foghorn';
 
 /**
  * 扮演 agent：手里只有说明书的文字，和搭档在聊天里说的话。
@@ -83,6 +83,18 @@ export function solveLamp(manual: string, rhythm: string): string {
   return text.match(new RegExp(`^- ${words[0][2]}：(\\d\\.\\d\\d)$`, 'm'))![1];
 }
 
+/** 四枚铜章按先后的顺序。`seals` 是桌上的四个图案。 */
+export function solveChart(manual: string, seals: string[]): string[] {
+  const text = section(manual, '海图桌');
+  const routes = [...text.matchAll(/^- .+线：(.+)$/gm)]
+    .map(([, route]) => route.split(' → '))
+    .filter((route) => seals.every((seal) => route.includes(seal)));
+  if (routes.length !== 1) {
+    throw new Error(`有 ${routes.length} 条航线符合：${seals.join('、')}`);
+  }
+  return routes[0].filter((seal) => seals.includes(seal));
+}
+
 export function solveSafe(manual: string, emblem: string, pulled: [string, string], frequency: string): string {
   const text = section(manual, '保险柜');
   const numberOf = (color: string) => text.match(new RegExp(`^- ${color}色：(\\d)$`, 'm'))![1];
@@ -97,15 +109,20 @@ export function solveSafe(manual: string, emblem: string, pulled: [string, strin
 }
 
 const COLOR_NAMES = { red: '红', blue: '蓝', yellow: '黄', white: '白', green: '绿', black: '黑' } as const;
+const SEAL_NAMES: Record<Seal, string> = SEALS;
 const EMBLEM_NAMES = { anchor: '船锚', lighthouse: '灯塔', gull: '海鸥', wheel: '船舵' } as const;
 
 /** 扮演房间里的人：把看到的画面说成一句话。 */
 export function describeView(view: FoghornView): string {
-  if (view.stage === 0) {
+  const mechanism = view.mechanisms[view.stage];
+  if (mechanism === 'levers') {
     return `拉杆从左到右是${view.levers.colors.map((color) => COLOR_NAMES[color]).join('、')}，铭牌是 ${view.levers.plaque}`;
   }
-  if (view.stage === 1) {
+  if (mechanism === 'lamp') {
     return `灯在闪：${view.lamp!.pattern.replaceAll('L', '长').replaceAll('S', '短').replace(' ', '，停一下，')}`;
+  }
+  if (mechanism === 'chart') {
+    return `四枚铜章是：${view.chart!.seals.map((seal) => SEAL_NAMES[seal]).join('、')}`;
   }
   return `柜门上的徽记是${EMBLEM_NAMES[view.safe!.emblem]}`;
 }
@@ -127,6 +144,10 @@ export class ScriptedGuide {
     if (match) {
       this.frequency = solveLamp(this.manual, match[1]);
       return `把旋钮转到 ${this.frequency}`;
+    }
+    match = message.match(/^四枚铜章是：(.+)$/);
+    if (match) {
+      return `依次按：${solveChart(this.manual, match[1].split('、')).join('、')}`;
     }
     match = message.match(/^柜门上的徽记是(.+)$/);
     if (match) {

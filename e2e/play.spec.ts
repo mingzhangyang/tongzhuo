@@ -55,6 +55,20 @@ async function solveLampStage(page: Page, rhythm: string): Promise<void> {
   await page.getByRole('button', { name: '就停在这个频率' }).click();
 }
 
+async function solveChartStage(page: Page): Promise<void> {
+  const seals = page.locator('.seal');
+  await expect(seals).toHaveCount(4);
+  const names = await seals.evaluateAll((all) => all.map((seal) => seal.getAttribute('aria-label')!.replace('铜章：', '')));
+  const order = (await ask(page, `四枚铜章是：${names.join('、')}`)).replace('依次按：', '').split('、');
+  expect(order).toHaveLength(4);
+  for (const [index, name] of order.entries()) {
+    await page.getByRole('button', { name: `铜章：${name}`, exact: true }).click();
+    await page.getByRole('button', { name: '按下这枚铜章' }).click();
+    // 第四枚按下就换到保险柜。
+    await expect(page.locator('.seal.is-pressed')).toHaveCount(index < 3 ? index + 1 : 0);
+  }
+}
+
 async function solveSafeStage(page: Page): Promise<void> {
   const emblem = (await page.locator('.emblem').getAttribute('aria-label'))!.split('：')[1];
   const code = (await ask(page, `柜门上的徽记是${emblem}`)).match(/\d{4}/)![0];
@@ -115,7 +129,8 @@ async function watchLamp(page: Page): Promise<string> {
     .join('');
 }
 
-test('人在手机页面上，agent 通过 /mcp，一起玩完一局', async ({ page, baseURL }) => {
+test('人在手机页面上，agent 通过 /mcp，一起玩完一局', async ({ page, context, baseURL }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => message.type() === 'error' && errors.push(message.text()));
@@ -129,10 +144,22 @@ test('人在手机页面上，agent 通过 /mcp，一起玩完一局', async ({ 
   await page.reload();
   await expect(page.getByText(pulls)).toBeVisible();
   await solveLampStage(page, await watchLamp(page));
+  await solveChartStage(page);
   await solveSafeStage(page);
 
   await expect(page.getByRole('heading', { name: '你们出来了！' })).toBeVisible();
-  await expect(page.getByText('0 次')).toBeVisible();
+  await expect(page.locator('.summary').getByText('0 次', { exact: true })).toBeVisible();
+  await expect(page.locator('.beacon.is-lit')).toHaveCount(3);
+  // 战报能贴给别人看，所以不能带房间地址。
+  await page.getByRole('button', { name: '复制战报' }).click();
+  await expect(page.getByRole('button', { name: '复制好了' })).toBeVisible();
+  const report = await page.evaluate(() => navigator.clipboard.readText());
+  expect(report).toContain('★★★');
+  expect(report).toContain('「小C」');
+  expect(report).not.toContain('/r/');
+  // 五页日志都在聊天里，读完的那本收到了首页。
+  await expect(page.locator('.message.is-note')).toHaveCount(5);
+  const title = (await page.getByText(/^读完了《/).textContent())!.match(/《(.+)》/)![1];
   expect(await agentGame).toMatchObject({ phase: 'over', strikes: 0, result: { won: true } });
   expect(errors).toEqual([]);
 
@@ -140,6 +167,12 @@ test('人在手机页面上，agent 通过 /mcp，一起玩完一局', async ({ 
   await page.getByRole('button', { name: '再来一局' }).click();
   await expect(page.getByText('用邀请码')).toBeVisible();
   expect(page.url()).not.toBe(oldRoom);
+
+  await page.goto('/');
+  await expect(page.getByText('最好成绩')).toContainText('按错 0 次');
+  await page.getByText(title).click();
+  await expect(page.locator('.book.paper p')).toHaveCount(5);
+  await expect(page.getByText('还有 3 本在雾里')).toBeVisible();
 });
 
 test('按错三次就输，刷新页面也还在结束的画面', async ({ page, baseURL }) => {
@@ -207,6 +240,23 @@ test('连接断了还没发现时，说的话会补发，按钮能再点', async
   await expect(mine).toHaveText(['好', '好', '灯在闪']);
 });
 
+test('声音能关掉，刷新后还记得；点一下短语就说出去', async ({ page, baseURL }) => {
+  const agent = await openAtLamp(page, baseURL!);
+  const sound = page.getByRole('button', { name: '声音' });
+  await expect(sound).toHaveAttribute('aria-pressed', 'true');
+  await sound.click();
+  await page.reload();
+  await expect(sound).toHaveAttribute('aria-pressed', 'false');
+
+  const quick = page.getByRole('button', { name: '再说一遍？' });
+  await expect(quick).toBeHidden();
+  await agent.call('say', { text: '灯怎么闪？' });
+  await quick.click();
+  await expect(page.locator('.message.is-person .message-text').last()).toHaveText('再说一遍？');
+  await expect(quick).toBeHidden();
+  expect((await agent.call('wait_for_message')).messages_for_you).toContainEqual(expect.stringContaining('再说一遍？'));
+});
+
 test('手机横过来也能玩完一局', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 844, height: 390 });
   const agent = await openRoom(page, baseURL!);
@@ -215,6 +265,7 @@ test('手机横过来也能玩完一局', async ({ page, baseURL }) => {
   await solveLeverStage(page);
   await expectWholeLamp(page);
   await solveLampStage(page, (await page.locator('.lamp-art').getAttribute('aria-label'))!.split('在闪：')[1]);
+  await solveChartStage(page);
   await solveSafeStage(page);
   await expect(page.getByRole('heading', { name: '你们出来了！' })).toBeVisible();
   expect(await agentGame).toMatchObject({ phase: 'over', result: { won: true } });

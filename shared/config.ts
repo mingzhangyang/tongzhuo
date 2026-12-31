@@ -8,6 +8,8 @@ export const ROUND = {
   limitMs: 15 * MINUTE,
   /** 按错这么多次就输。 */
   maxStrikes: 3,
+  /** 这么快出来，多得一颗星。 */
+  swiftMs: 6 * MINUTE,
   /** agent 没动静时停表，免得输得冤。 */
   pauseWhileAgentIsSilent: true,
 } as const;

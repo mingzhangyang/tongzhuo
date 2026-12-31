@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { FoghornAction, FoghornView } from '../../shared/foghorn';
+import { SEALS, STORY_COUNT, type FoghornAction, type FoghornView, type Seal } from '../../shared/foghorn';
 import { GUIDE, OPERATOR, foghorn, type FoghornState } from '../../worker/src/games/foghorn';
+import { STORIES } from '../../worker/src/games/foghorn/stories';
 import { ScriptedGuide, describeView } from '../support/guide';
 
 const viewOf = (state: FoghornState) => foghorn.viewFor(state, OPERATOR) as FoghornView;
@@ -26,13 +27,18 @@ function follow(state: FoghornState, instruction: string): FoghornState {
   if (frequency) {
     state = act(state, { type: 'tune', turn: state.turn, frequency: Number(frequency[1] + frequency[2]) }).state;
   }
+  const sealIds = Object.fromEntries(Object.entries(SEALS).map(([id, name]) => [name, id as Seal]));
+  for (const name of instruction.match(/^依次按：(.+)$/)?.[1].split('、') ?? []) {
+    const view = viewOf(state);
+    state = act(state, { type: 'press-seal', turn: view.turn, index: view.chart!.seals.indexOf(sealIds[name]) }).state;
+  }
   const code = instruction.match(/密码是 (\d{4})/);
   return code ? act(state, { type: 'enter-code', turn: state.turn, code: code[1] }).state : state;
 }
 
 function solve(state: FoghornState): FoghornState {
   const guide = new ScriptedGuide(foghorn.handoutFor(state, GUIDE)!);
-  for (let step = 0; step < 3; step += 1) {
+  for (let step = 0; step < 4; step += 1) {
     state = follow(state, guide.answer(describeView(viewOf(state))));
   }
   return state;
@@ -40,14 +46,15 @@ function solve(state: FoghornState): FoghornState {
 
 /** 做一件一定会错的事。 */
 function mistake(state: FoghornState): FoghornAction {
-  const { turn, stage, levers, lamp, safe, pulled } = state;
-  if (stage === 0) {
-    const index = [0, 1, 2, 3].find((i) => i !== levers.answer[pulled.length] && !pulled.includes(i))!;
-    return { type: 'pull-lever', turn, index };
+  const { turn, levers, lamp, chart, safe, pulled, pressed } = state;
+  const other = (answer: number[], done: number[]) =>
+    [0, 1, 2, 3].find((i) => i !== answer[done.length] && !done.includes(i))!;
+  switch (viewOf(state).mechanisms[state.stage]) {
+    case 'levers': return { type: 'pull-lever', turn, index: other(levers.answer, pulled) };
+    case 'lamp': return { type: 'tune', turn, frequency: lamp.frequency === 300 ? 301 : 300 };
+    case 'chart': return { type: 'press-seal', turn, index: other(chart!.answer, pressed!) };
+    default: return { type: 'enter-code', turn, code: safe.code === '0000' ? '0001' : '0000' };
   }
-  return stage === 1
-    ? { type: 'tune', turn, frequency: lamp.frequency === 300 ? 301 : 300 }
-    : { type: 'enter-code', turn, code: safe.code === '0000' ? '0001' : '0000' };
 }
 
 describe('雾港信号站：出题', () => {
@@ -84,6 +91,86 @@ describe('雾港信号站：出题', () => {
       expect(codes.filter((code) => code === flashes).length).toBeGreaterThanOrEqual(2);
     }
   });
+});
+
+describe('海图桌', () => {
+  it('四个图案各不相同，也没有两个只差一处；总有别的航线只差一处', () => {
+    const look = (seal: string) => seal.split('-')[0];
+    for (let seed = 0; seed < 300; seed += 1) {
+      const { manual, chart } = foghorn.create(`chart-${seed}`);
+      expect(new Set(chart!.seals.map(look)).size).toBe(4);
+      expect([...chart!.answer].sort()).toEqual([0, 1, 2, 3]);
+      const looks = Object.fromEntries(Object.entries(SEALS).map(([id, name]) => [name, look(id)]));
+      const routes = [...manual.matchAll(/^- .+线：(.+ → .+)$/gm)].map(([, route]) => route.split(' → '));
+      expect(routes).toHaveLength(4);
+      // 只说「水母」不说几条触手，就会有好几条航线都对得上。
+      const alike = routes.filter((route) => chart!.seals.every((seal) => route.some((name) => looks[name] === look(seal))));
+      expect(alike.length).toBeGreaterThanOrEqual(3);
+      routes.forEach((route) => expect(new Set(route).size).toBe(route.length));
+    }
+  });
+
+  it('按对的留着，按错只记叉；全按对了才轮到保险柜', () => {
+    let state = foghorn.create('seals');
+    const guide = new ScriptedGuide(state.manual);
+    state = follow(state, guide.answer(describeView(viewOf(state))));
+    state = follow(state, guide.answer(describeView(viewOf(state))));
+    const { answer } = state.chart!;
+    state = act(state, { type: 'press-seal', turn: state.turn, index: answer[0] }).state;
+    expect(foghorn.act(state, OPERATOR, { type: 'press-seal', turn: state.turn, index: answer[0] })).toEqual({ error: 'stale-action' });
+    state = act(state, { type: 'press-seal', turn: state.turn, index: answer[2] }).state;
+    expect(viewOf(state)).toMatchObject({ strikes: 1, stage: 2, safe: null, chart: { pressed: [answer[0]] } });
+    for (const index of answer.slice(1)) {
+      state = act(state, { type: 'press-seal', turn: state.turn, index }).state;
+    }
+    expect(viewOf(state)).toMatchObject({ strikes: 1, stage: 3, chart: { pressed: answer } });
+    expect(viewOf(state).safe).not.toBeNull();
+  });
+});
+
+describe('值班日志', () => {
+  it('每本五页，有编号，页面上写的总数对得上', () => {
+    expect(STORIES).toHaveLength(STORY_COUNT);
+    expect(new Set(STORIES.map(({ id }) => id)).size).toBe(STORY_COUNT);
+    STORIES.forEach(({ pages }) => expect(pages).toHaveLength(5));
+  });
+
+  it('故事里没有会被当成线索的话', () => {
+    for (const page of STORIES.flatMap(({ pages }) => pages)) {
+      expect(page).not.toMatch(/[红蓝黄白绿黑左右]|\d|第[一二三四]|长短|触手|王冠/);
+    }
+  });
+
+  it('开局一页，每解开一个机关一页，赢了才给整本', () => {
+    let state = foghorn.create('story');
+    const guide = new ScriptedGuide(state.manual);
+    const pages = [foghorn.openingNote(state)];
+    while (!state.result) {
+      expect(viewOf(state).story).toBeNull();
+      const instruction = guide.answer(describeView(viewOf(state)));
+      const before = state;
+      state = follow(state, instruction);
+      pages.push(before.story!.pages[state.stage]);
+    }
+    expect(viewOf(state).story).toEqual(state.story);
+    expect(pages).toEqual(state.story!.pages);
+    const wrong = foghorn.create('story');
+    expect(act(wrong, mistake(wrong)).note).toBeUndefined();
+    expect(viewOf({ ...wrong, result: { won: false, reason: 'time' } }).story).toBeNull();
+  });
+});
+
+it('加海图桌以前开的局，更新后还能接着玩完', () => {
+  const { chart: _chart, story: _story, pressed: _pressed, ...old } = foghorn.create('old-room');
+  const guide = new ScriptedGuide(old.manual);
+  let state: FoghornState = old;
+  expect(viewOf(state).mechanisms).toEqual(['levers', 'lamp', 'safe']);
+  for (let step = 0; step < 3; step += 1) {
+    state = follow(state, guide.answer(describeView(viewOf(state))));
+  }
+  expect(state.result).toEqual({ won: true, reason: 'escaped' });
+  expect(viewOf(state)).toMatchObject({ chart: null, story: null, answers: { seals: [] } });
+  expect(foghorn.openingNote(state)).toBeNull();
 });
 
 describe('雾港信号站：规则', () => {
@@ -124,13 +211,14 @@ describe('雾港信号站：规则', () => {
     const state = foghorn.create('order');
     expect(foghorn.act(state, OPERATOR, { type: 'enter-code', turn: 0, code: state.safe.code })).toEqual({ error: 'stale-action' });
     expect(foghorn.act(state, OPERATOR, { type: 'tune', turn: 0, frequency: state.lamp.frequency })).toEqual({ error: 'stale-action' });
+    expect(foghorn.act(state, OPERATOR, { type: 'press-seal', turn: 0, index: state.chart!.answer[0] })).toEqual({ error: 'stale-action' });
     const pulled = act(state, { type: 'pull-lever', turn: 0, index: state.levers.answer[0] }).state;
     expect(foghorn.act(pulled, OPERATOR, { type: 'pull-lever', turn: 1, index: state.levers.answer[0] })).toEqual({ error: 'stale-action' });
   });
 
   it.each([
     null, 'pull', {}, { type: 'pull-lever', index: 0 }, { type: 'pull-lever', turn: 0, index: 4 },
-    { type: 'pull-lever', turn: 0, index: 1.5 }, { type: 'tune', turn: 0, frequency: 3.62 },
+    { type: 'pull-lever', turn: 0, index: 1.5 }, { type: 'press-seal', turn: 0, index: 4 }, { type: 'tune', turn: 0, frequency: 3.62 },
     { type: 'enter-code', turn: 0, code: 1234 }, { type: 'enter-code', turn: 0, code: '123' }, { type: 'win', turn: 0 },
   ])('不认识的动作不理会：%j', (action) => {
     expect(foghorn.act(foghorn.create('bad'), OPERATOR, action)).toEqual({ error: 'invalid-action' });
@@ -154,23 +242,27 @@ describe('雾港信号站：谁能看到什么', () => {
       const state = foghorn.create(`view-${seed}`);
       const view = viewOf(state);
       expect(view.lamp).toBeNull();
+      expect(view.chart).toBeNull();
       expect(view.safe).toBeNull();
+      expect(view.story).toBeNull();
       expect(view.answers).toBeNull();
-      expect(Object.keys(view).sort()).toEqual(['answers', 'lamp', 'levers', 'maxStrikes', 'safe', 'stage', 'strikes', 'turn']);
+      expect(Object.keys(view).sort()).toEqual([
+        'answers', 'chart', 'lamp', 'levers', 'maxStrikes', 'mechanisms', 'safe', 'stage', 'story', 'strikes', 'turn',
+      ]);
       expect(Object.keys(view.levers).sort()).toEqual(['colors', 'plaque', 'pulled']);
       expect(foghorn.handoutFor(state, OPERATOR)).toBeNull();
     }
   });
 
-  it('agent 看不到画面：进度里没有颜色、铭牌、节奏和徽记', () => {
+  it('agent 看不到画面：进度里没有颜色、铭牌、节奏、铜章和徽记', () => {
     const state = foghorn.create('blind');
     expect(foghorn.viewFor(state, GUIDE)).toBeNull();
-    expect(JSON.stringify(foghorn.agentStatus(state))).not.toMatch(/red|blue|plaque|emblem|pattern|答案/);
+    expect(JSON.stringify(foghorn.agentStatus(state))).not.toMatch(/red|blue|plaque|emblem|pattern|seal|水母|答案/);
   });
 
   it('按错时的提示不说错在哪、该按什么', () => {
     const state = foghorn.create('quiet');
     const { events } = act(state, mistake(state));
-    expect(events).toEqual(['「拉杆台」按错了，记一个叉（1/3）。']);
+    expect(events).toEqual(['「拉杆台」按错了，警报灯亮了（1/3）。']);
   });
 });

@@ -1,26 +1,8 @@
 import { isPersonToken } from '../shared/protocol';
+import { read, write } from './storage';
 
 const TOKEN_KEY = 'tongzhuo.token';
 const NAME_KEY = 'tongzhuo.name';
-const memory = new Map<string, string>();
-
-function read(key: string): string | null {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return memory.get(key) ?? null;
-  }
-}
-
-function write(key: string, value: string): void {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // 无痕模式可能不让存，那就只在这个页面里记着。
-    memory.set(key, value);
-  }
-}
-
 /** 这个浏览器的匿名身份。凭它断线后能坐回原位。 */
 export function personToken(): string {
   const stored = read(TOKEN_KEY);

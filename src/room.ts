@@ -1,10 +1,11 @@
 import type { ChatMessage, ErrorCode, RoomView, SeatView } from '../shared/protocol';
 import { ChatPanel } from './chat';
 import { Connection, type LinkStatus } from './connection';
-import { h } from './dom';
+import { h, svg } from './dom';
 import { FoghornBoard } from './games/foghorn/board';
 import { goToNewRoom } from './home';
 import { Lobby } from './lobby';
+import { enableSound, isSoundOn, play, setSound } from './sound';
 
 const ERROR_TEXT: Partial<Record<ErrorCode, string>> = {
   'rate-limited': '发得太快了，歇几秒再发。',
@@ -52,7 +53,10 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
   const strikes = h('span', { class: 'strikes', role: 'img' });
   const agentChip = h('span', { class: 'agent-chip' });
   const stage = h('section', { class: 'stage', 'aria-label': '房间' });
-  const header = h('header', { class: 'topbar' }, strikes, h('div', { class: 'clock' }, time, timeNote), agentChip);
+  const fuse = h('i', { class: 'fuse', 'aria-hidden': 'true' });
+  const header = h('header', { class: 'topbar' },
+    strikes, h('div', { class: 'clock' }, time, timeNote), h('div', { class: 'topbar-end' }, agentChip, soundButton()), fuse);
+  let lastSecond = -1;
 
   const chat = new ChatPanel((text) => {
     if (!connection.send({ type: 'chat', text })) {
@@ -83,6 +87,12 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
     const { clock, phase } = room;
     const left = Math.max(0, clock.leftMs - (clock.isRunning ? Date.now() - receivedAt : 0));
     time.textContent = formatTime(left);
+    app.style.setProperty('--time-left', (left / clock.limitMs).toFixed(3));
+    const second = Math.ceil(left / 1_000);
+    if (phase === 'playing' && clock.isRunning && second !== lastSecond && second <= 30 && second > 0) {
+      play('hurry');
+    }
+    lastSecond = second;
     time.classList.toggle('is-low', phase === 'playing' && left < 60_000);
     const isStopped = phase === 'playing' && !clock.isRunning;
     time.classList.toggle('is-stopped', isStopped);
@@ -113,7 +123,7 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
     } else {
       board.update(room);
       const { strikes: count, maxStrikes } = board.score;
-      strikes.replaceChildren(...Array.from({ length: maxStrikes }, (_, i) => h('i', { class: i < count ? 'is-on' : '' }, '✕')));
+      strikes.replaceChildren(...Array.from({ length: maxStrikes }, (_, i) => h('i', { class: i < count ? 'is-on' : '' })));
       strikes.setAttribute('aria-label', `按错 ${count} 次，满 ${maxStrikes} 次就输`);
       if (board.element.parentElement !== stage) {
         stage.replaceChildren(board.element);
@@ -146,6 +156,9 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
   const connection = new Connection(roomId, (message) => {
     switch (message.type) {
       case 'room':
+        if (room?.phase === 'lobby' && message.room.phase === 'playing') {
+          play('start');
+        }
         room = message.room;
         receivedAt = Date.now();
         return render();
@@ -168,7 +181,24 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
 
   const onChat = (message: ChatMessage) => chat.add(message);
   window.setInterval(renderClock, 250);
+  enableSound();
   followKeyboard(app);
+}
+
+function soundButton(): HTMLButtonElement {
+  const icon = (isOn: boolean) => svg(`<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500Z"/>${
+    isOn ? '<path d="M15.500 9c1.500 1.800 1.500 4.200 0 6M18.500 6.500c3 3.200 3 7.800 0 11"/>' : '<path d="m16 9.500 5 5M21 9.500l-5 5"/>'}</svg>`);
+  const button = h('button', { type: 'button', class: 'sound', 'aria-label': '声音' });
+  const show = () => {
+    button.replaceChildren(icon(isSoundOn()));
+    button.setAttribute('aria-pressed', String(isSoundOn()));
+  };
+  button.addEventListener('click', () => {
+    setSound(!isSoundOn());
+    show();
+  });
+  show();
+  return button;
 }
 
 /** 键盘至少这么高。地址栏收放引起的变化比它小。 */

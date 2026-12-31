@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGENT, CHAT, ROOM_TTL_MS, ROUND } from '../../shared/config';
-import type { FoghornView } from '../../shared/foghorn';
+import { SEALS, type FoghornView, type Seal } from '../../shared/foghorn';
 import { CLOSE_CODES } from '../../shared/protocol';
 import { ScriptedGuide, describeView } from '../support/guide';
 import { TestRoom, settle, type Browser } from './harness';
@@ -129,7 +129,7 @@ describe('说明书不泄露', () => {
       expect(sent).not.toContain(line);
     }
     expect(sent).not.toMatch(/seed|manual|answer"|"code":"\d{4}"/);
-    expect(gameView(browser)).toMatchObject({ lamp: null, safe: null, answers: null });
+    expect(gameView(browser)).toMatchObject({ lamp: null, chart: null, safe: null, answers: null, story: null });
     expect(sent).not.toContain(`"${lamp.word}"`);
     expect(sent).not.toContain(safe.code);
     expect(sent).not.toContain(JSON.stringify(levers.answer));
@@ -273,7 +273,8 @@ describe('输赢', () => {
     const { browser, code } = await test.start();
     const guide = new ScriptedGuide((await test.agent(code, 'manual')).manual!);
     const names: Record<string, string> = { 红: 'red', 蓝: 'blue', 黄: 'yellow', 白: 'white', 绿: 'green', 黑: 'black' };
-    for (let stage = 0; stage < 3; stage += 1) {
+    const sealIds = Object.fromEntries(Object.entries(SEALS).map(([id, name]) => [name, id as Seal]));
+    for (let stage = 0; stage < 4; stage += 1) {
       const waiting = test.agent(code, 'wait');
       await browser.send({ type: 'chat', text: describeView(gameView(browser)) });
       let { state } = await waiting;
@@ -290,6 +291,10 @@ describe('输赢', () => {
         }
       } else if (stage === 1) {
         await act({ type: 'tune', frequency: Math.round(Number(instruction.match(/\d\.\d\d/)![0]) * 100) });
+      } else if (stage === 2) {
+        for (const name of instruction.replace('依次按：', '').split('、')) {
+          await act({ type: 'press-seal', index: gameView(browser).chart!.seals.indexOf(sealIds[name]) });
+        }
       } else {
         await act({ type: 'enter-code', code: instruction.match(/\d{4}/)![0] });
       }
@@ -297,6 +302,11 @@ describe('输赢', () => {
     }
     expect(browser.view).toMatchObject({ phase: 'over', result: { won: true } });
     expect(gameView(browser).strikes).toBe(0);
+    // 日志一页一页出现在聊天里，agent 也收得到，并且知道那不是线索。
+    const { pages } = test.secretGame.story!;
+    expect(browser.chat.filter(({ kind }) => kind === 'note').map(({ text }) => text)).toEqual(pages);
+    const { state: end } = await test.agent(code, 'wait');
+    expect(end!.room_events).toContain(`值班日志（故事，不是线索）：${pages.at(-1)}`);
   });
 });
 
