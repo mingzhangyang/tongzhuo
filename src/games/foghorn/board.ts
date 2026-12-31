@@ -13,7 +13,8 @@ import { harborScene } from '../../harbor';
 import { emblemArt, lampArt, leverArt } from './art';
 import { describeRhythm, flashSteps } from './rhythm';
 
-type Act = (action: FoghornAction) => void;
+/** 发出去了就返回 true。 */
+type Act = (action: FoghornAction) => boolean;
 
 const CODE_LENGTH = 4;
 const LOSS_TEXT: Record<string, string> = { strikes: '按错太多次，警报响了，门锁死了。', time: '时间到了，雾把信号站吞没了。' };
@@ -32,6 +33,8 @@ export class FoghornBoard {
   private frequency = Math.round((MIN_FREQUENCY + MAX_FREQUENCY) / 2);
   private code = '';
   private flashTimer = 0;
+  /** 动作发出去了，还没见到结果，按钮先不能再点。 */
+  private isWaiting = false;
 
   constructor(private readonly act: Act, private readonly playAgain: () => void) {
     this.element.append(this.tabs, this.panel);
@@ -46,6 +49,11 @@ export class FoghornBoard {
     const before = this.view;
     this.view = view;
     this.room = room;
+    if (this.isWaiting) {
+      // 局面没变，多半是动作在断线时丢了。重画一次，按钮才能再点。没丢也不怕，服务器同一下只算一次。
+      this.isWaiting = false;
+      this.drawn = '';
+    }
     if (!before || before.stage !== view.stage) {
       this.shown = Math.min(view.stage, MECHANISMS.length - 1);
     }
@@ -78,6 +86,11 @@ export class FoghornBoard {
       () => this.lamp(this.view!, isCurrent),
       () => this.safe(this.view!),
     ][this.shown]());
+  }
+
+  private perform(button: HTMLButtonElement, action: FoghornAction): void {
+    this.isWaiting = this.act(action);
+    button.disabled = this.isWaiting;
   }
 
   private drawTabs(view: FoghornView): void {
@@ -121,8 +134,7 @@ export class FoghornBoard {
     };
     pull.addEventListener('click', () => {
       if (this.selectedLever !== null) {
-        pull.disabled = true;
-        this.act({ type: 'pull-lever', turn: view.turn, index: this.selectedLever });
+        this.perform(pull, { type: 'pull-lever', turn: view.turn, index: this.selectedLever });
       }
     });
     return h('div', { class: 'console' },
@@ -168,8 +180,7 @@ export class FoghornBoard {
           type: 'button',
           class: 'button button-primary act',
           onclick: (event: Event) => {
-            (event.currentTarget as HTMLButtonElement).disabled = true;
-            this.act({ type: 'tune', turn: view.turn, frequency: this.frequency });
+            this.perform(event.currentTarget as HTMLButtonElement, { type: 'tune', turn: view.turn, frequency: this.frequency });
           },
         }, '就停在这个频率')));
   }
@@ -206,8 +217,7 @@ export class FoghornBoard {
     }, label);
     const digit = (value: string) => key(value, () => { this.code = (this.code + value).slice(0, CODE_LENGTH); });
     open.addEventListener('click', () => {
-      open.disabled = true;
-      this.act({ type: 'enter-code', turn: view.turn, code: this.code });
+      this.perform(open, { type: 'enter-code', turn: view.turn, code: this.code });
     });
     show();
     return h('div', { class: 'safe' },
@@ -250,9 +260,12 @@ export class FoghornBoard {
 /** 按住会一直动的按钮。 */
 function holdButton(button: HTMLButtonElement, press: () => void): HTMLButtonElement {
   let timer = 0;
+  let hasRepeated = false;
   const stop = () => clearTimeout(timer);
   button.addEventListener('pointerdown', () => {
+    hasRepeated = false;
     const repeat = () => {
+      hasRepeated = true;
       press();
       timer = window.setTimeout(repeat, 70);
     };
@@ -261,6 +274,11 @@ function holdButton(button: HTMLButtonElement, press: () => void): HTMLButtonEle
   for (const type of ['pointerup', 'pointerleave', 'pointercancel', 'contextmenu']) {
     button.addEventListener(type, stop);
   }
-  button.addEventListener('click', press);
+  button.addEventListener('click', (event) => {
+    // 按住以后松手也会有一次点击，不能再多动一下。detail 是 0 的来自键盘。
+    if (!hasRepeated || event.detail === 0) {
+      press();
+    }
+  });
   return button;
 }

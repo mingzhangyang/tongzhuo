@@ -17,6 +17,10 @@ export class ChatPanel {
   private readonly thinking = h('li', { class: 'thinking', hidden: true });
   private readonly input: HTMLTextAreaElement;
   private readonly seen = new Set<number>();
+  /** 发出去了，还没在聊天里见到的话。`after` 是发的时候最新的一条。 */
+  private unconfirmed: { text: string; after: number }[] = [];
+  private lastId = 0;
+  private mySeat = '';
   private lastKind: ChatMessage['kind'] | null = null;
   private agent: SeatView | undefined;
   private invite = '';
@@ -54,6 +58,13 @@ export class ChatPanel {
     this.seen.clear();
     this.list.replaceChildren(this.thinking);
     messages.forEach((message) => this.add(message));
+    // 刚连回来，这里是全部聊天。里面还没有的话，就是断线时丢了，再发一次。
+    this.unconfirmed.forEach(({ text }) => this.send(text));
+  }
+
+  /** 房间没收下最早的那句，已经告诉玩家了，不用再发。 */
+  noteRefused(): void {
+    this.unconfirmed.shift();
   }
 
   add(message: ChatMessage): void {
@@ -61,6 +72,13 @@ export class ChatPanel {
       return;
     }
     this.seen.add(message.id);
+    this.lastId = Math.max(this.lastId, message.id);
+    const confirmed = message.seatId === this.mySeat
+      ? this.unconfirmed.findIndex(({ text, after }) => text === message.text && message.id > after)
+      : -1;
+    if (confirmed >= 0) {
+      this.unconfirmed.splice(confirmed, 1);
+    }
     this.lastKind = message.kind;
     const item = message.kind === 'system'
       ? h('li', { class: 'message is-system' }, message.text)
@@ -76,7 +94,8 @@ export class ChatPanel {
     this.list.scrollTop = this.list.scrollHeight;
   }
 
-  setAgent(agent: SeatView | undefined): void {
+  setSeats(mySeat: string, agent: SeatView | undefined): void {
+    this.mySeat = mySeat;
     this.agent = agent;
     this.updateThinking();
   }
@@ -113,6 +132,7 @@ export class ChatPanel {
   private submit(): void {
     const text = this.input.value.trim();
     if (text && this.send(text)) {
+      this.unconfirmed.push({ text, after: this.lastId });
       this.input.value = '';
       this.fitInput();
     }

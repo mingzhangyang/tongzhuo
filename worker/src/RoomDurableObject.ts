@@ -369,7 +369,7 @@ export class RoomDurableObject {
     }
     const response = await this.run((now) => this.handleAgentCommand(request, now));
     // 说完话接着等，省得它为等回答再调用一次。
-    return request.op === 'say' && request.wait !== false && !response.error && response.state?.phase !== 'over'
+    return request.op === 'say' && request.wait !== false && !response.error
       ? this.waitForNews(request.secret, false)
       : response;
   }
@@ -448,6 +448,10 @@ export class RoomDurableObject {
       }
       case 'say': {
         const error = this.agentSays(room, agent, normalizeAgentText(request.text), now);
+        if (!error && request.wait !== false) {
+          // 接着就要等消息。这里先看的话，它思考时到的消息会被当成看过了，白等一场。
+          return {};
+        }
         return { ...(error && { error }), state: this.answerAgent(room, agent, now) };
       }
       case 'leave':

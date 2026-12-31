@@ -44,12 +44,13 @@ export class Connection {
       return false;
     }
     this.socket.send(JSON.stringify(message));
+    this.expectAnswer();
     return true;
   }
 
   open(): void {
     clearTimeout(this.retryTimer);
-    clearTimeout(this.answerTimer);
+    this.stopExpecting();
     this.socket?.close();
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(`${protocol}//${location.host}/ws/${this.roomId}`);
@@ -61,7 +62,7 @@ export class Connection {
       if (this.socket !== socket) {
         return;
       }
-      clearTimeout(this.answerTimer);
+      this.stopExpecting();
       if (data === HEARTBEAT_RESPONSE) {
         return;
       }
@@ -77,6 +78,7 @@ export class Connection {
         return;
       }
       this.socket = null;
+      this.stopExpecting();
       if (code === CLOSE_CODES.replaced) {
         this.setStatus('replaced');
       } else if (code === CLOSE_CODES.roomFull) {
@@ -97,12 +99,21 @@ export class Connection {
       this.open();
     } else if (this.socket.readyState === WebSocket.OPEN) {
       this.socket.send(HEARTBEAT_REQUEST);
-      clearTimeout(this.answerTimer);
-      this.answerTimer = window.setTimeout(() => {
-        this.setStatus('offline');
-        this.open();
-      }, ANSWER_MS);
+      this.expectAnswer();
     }
+  }
+
+  /** 房间对每条消息都有回应。等不到，就是连接早断了，只是浏览器还没发现。 */
+  private expectAnswer(): void {
+    this.answerTimer ||= window.setTimeout(() => {
+      this.setStatus('offline');
+      this.open();
+    }, ANSWER_MS);
+  }
+
+  private stopExpecting(): void {
+    clearTimeout(this.answerTimer);
+    this.answerTimer = 0;
   }
 
   private setStatus(status: LinkStatus): void {
