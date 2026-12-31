@@ -14,6 +14,9 @@ const ERROR_TEXT: Partial<Record<ErrorCode, string>> = {
   'invite-unavailable': '现在邀请不了 agent。',
 };
 
+/** 聊天被退回时的代号。 */
+const CHAT_REFUSALS = new Set<ErrorCode>(['rate-limited', 'chat-full', 'message-too-long']);
+
 export function formatTime(ms: number): string {
   const seconds = Math.ceil(ms / 1_000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
@@ -66,7 +69,9 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
   const board = new FoghornBoard((action) => {
     if (!connection.send({ type: 'act', action })) {
       showNotice('现在没连上，连上后再试。');
+      return false;
     }
+    return true;
   }, goToNewRoom);
 
   app.replaceChildren(h('main', { class: 'room' }, header, h('div', { class: 'room-main' }, stage, chat.element), link, notice));
@@ -118,7 +123,7 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
         ? { name: agent?.agent?.hasJoined ? agent.name : null, onReplace: () => connection.send({ type: 'replace-agent' }) }
         : null);
     }
-    chat.setAgent(agent);
+    chat.setSeats(room.yourSeat, agent);
   };
 
   const showLink = (status: LinkStatus) => {
@@ -152,6 +157,9 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
         lobby.setInvite(message.code);
         return chat.setInvite(message.code);
       case 'error': {
+        if (CHAT_REFUSALS.has(message.code)) {
+          chat.noteRefused();
+        }
         const text = ERROR_TEXT[message.code];
         return text ? showNotice(text) : undefined;
       }
@@ -163,13 +171,28 @@ export function renderRoom(app: HTMLElement, roomId: string): void {
   followKeyboard(app);
 }
 
+/** 键盘至少这么高。地址栏收放引起的变化比它小。 */
+const MIN_KEYBOARD_HEIGHT = 120;
+
 /** 手机键盘弹出时，页面缩到剩下的高度，画面和输入框都看得见。 */
 function followKeyboard(app: HTMLElement): void {
   const viewport = window.visualViewport;
+  // 电脑上窗口变矮不是因为键盘。
+  const isTouch = window.matchMedia('(pointer: coarse)');
+  let width = 0;
+  let fullHeight = 0;
   const update = () => {
     const height = viewport?.height ?? window.innerHeight;
     app.style.setProperty('--app-height', `${height}px`);
-    app.classList.toggle('is-compact', height < 520 && window.innerWidth < 900);
+    // 矮不一定是有键盘，手机横过来也矮。要和同一个方向上没键盘时比。
+    if (window.innerWidth !== width) {
+      // 刚转过来，可能键盘还开着。没键盘时的高度大约就是转之前的宽度。
+      fullHeight = width;
+      width = window.innerWidth;
+    }
+    fullHeight = Math.max(fullHeight, height);
+    const hasKeyboard = document.activeElement instanceof HTMLTextAreaElement && height < fullHeight - MIN_KEYBOARD_HEIGHT;
+    app.classList.toggle('is-compact', isTouch.matches && hasKeyboard && height < 520);
     window.scrollTo(0, 0);
   };
   viewport?.addEventListener('resize', update);

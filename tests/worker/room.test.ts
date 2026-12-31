@@ -330,6 +330,19 @@ describe('聊天', () => {
     expect((await saying).state).toMatchObject({ messages_for_you: ['四根拉杆'] });
   });
 
+  it('agent 思考时到的话和房间里的事，说完话马上带回来', async () => {
+    const test = await TestRoom.open();
+    const { browser, code } = await test.start();
+    await browser.send({ type: 'chat', text: '四根拉杆' });
+    await test.agent(code, 'wait');
+    await browser.send({ type: 'chat', text: '铭牌是 7' });
+    await mistake(test, browser);
+    // 时间没往前走，所以能等到就说明没有白等。
+    const { state } = await test.agent(code, 'say', { text: '铭牌上是几？' });
+    expect(state?.messages_for_you).toEqual(['铭牌是 7']);
+    expect(state?.room_events).toEqual([expect.stringContaining('按错了')]);
+  });
+
   it('没回答的消息会一直带着，说话后才算回答了', async () => {
     const test = await TestRoom.open();
     const { browser, code } = await test.start();
