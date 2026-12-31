@@ -1,0 +1,31 @@
+name = "tongzhuo"
+main = "worker/src/index.ts"
+compatibility_date = "2026-09-06"
+
+[observability]
+enabled = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+# 静态文件也经过 Worker，这样每个响应都带上安全响应头。
+run_worker_first = true
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RoomDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomDurableObject"]
+
+# 按网络地址限速。namespace_id 在同一个 Cloudflare 账号里不能和别的项目重复。
+[[ratelimits]]
+name = "AGENT_CALL_LIMIT"
+namespace_id = "7401"
+simple = { limit = 600, period = 60 }
+
+[[ratelimits]]
+name = "ROOM_OPEN_LIMIT"
+namespace_id = "7402"
+simple = { limit = 60, period = 60 }
