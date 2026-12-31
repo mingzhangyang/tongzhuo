@@ -40,9 +40,7 @@ async function answer(request: Request, env: Env, url: URL): Promise<Response> {
     return Response.json({ status: 'ok' });
   }
   if (url.pathname === MCP_PATH) {
-    if (!isSameOrigin(request)) {
-      return refuse('origin-not-allowed', 403);
-    }
+    // 不看 Origin：有的 agent 会带上自家网站的。这里没有 cookie，只认邀请码。
     return handleMcpRequest(request, async (roomId, agentRequest) => {
       // 房间号可以乱编，每编一个就会启动一个房间，所以先按地址限速。
       if (!(await env.AGENT_CALL_LIMIT.limit({ key: callerKey(request) })).success) {

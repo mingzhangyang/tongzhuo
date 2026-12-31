@@ -38,8 +38,9 @@ export class ChatPanel {
       class: 'field', rows: 1, maxlength: CHAT.maxLength, placeholder: '告诉 agent 你看到了什么', 'aria-label': '给 agent 的话', enterkeyhint: 'send',
     });
     this.input.addEventListener('keydown', (event) => {
-      // 拼音输入法用回车选字时不能发出去。
-      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      // 拼音输入法用回车选字时不能发出去。Safari 这时 isComposing 已经是 false，只有键码 229 认得出来。
+      const isChoosingWord = event.isComposing || event.keyCode === 229;
+      if (event.key === 'Enter' && !event.shiftKey && !isChoosingWord) {
         event.preventDefault();
         this.submit();
       }

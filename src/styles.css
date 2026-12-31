@@ -112,6 +112,10 @@ ol, ul { list-style: none; }
 .book summary { padding: 11px 0; font: 700 16px/1.4 var(--serif); cursor: pointer; }
 .book p { padding-bottom: 10px; font: 15px/1.7 var(--serif); }
 .book.is-missing { padding: 11px 14px; border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-size: 14px; }
+/* 地址不对时的页面。 */
+.not-found h1 { font-size: 44px; letter-spacing: .06em; }
+.not-found .home-lead { margin-bottom: 0; }
+.not-found .button { width: 100%; margin-top: 24px; }
 .home-foot { color: var(--muted); font-size: 14px; }
 a { color: var(--teal); }
 

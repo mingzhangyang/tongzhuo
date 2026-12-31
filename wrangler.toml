@@ -8,6 +8,8 @@ enabled = true
 [assets]
 directory = "./dist"
 binding = "ASSETS"
+# 找不到的地址给 404.html，状态还是 404。
+not_found_handling = "404-page"
 # 静态文件也经过 Worker，这样每个响应都带上安全响应头。
 run_worker_first = true
 
