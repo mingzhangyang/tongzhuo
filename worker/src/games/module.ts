@@ -24,8 +24,8 @@ export interface GameResult {
 }
 
 export type ActOutcome<State> =
-  /** `events` 是房间里所有人都能知道的事，不能写只有某个座位才该知道的细节。 */
-  | { state: State; events: string[] }
+  /** `events` 是房间里所有人都能知道的事，不能写只有某个座位才该知道的细节。`note` 是翻到的一页故事。 */
+  | { state: State; events: string[]; note?: string }
   | { error: string };
 
 export interface GameModule<State = unknown> {
@@ -36,6 +36,8 @@ export interface GameModule<State = unknown> {
   clock: { limitMs: number; pauseWhileAgentIsSilent: boolean };
   /** 同一个种子总是生成同一局。种子等于答案，绝不能发给任何座位。 */
   create(seed: string): State;
+  /** 开局时念给所有人听的一段故事。没有就返回 null。 */
+  openingNote(state: State): string | null;
   /** 这个座位能看到的画面，会原样发到浏览器。 */
   viewFor(state: State, role: string): unknown;
   /** 只发给这个座位的文字资料，比如说明书。没有就返回 null。 */

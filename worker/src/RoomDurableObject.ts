@@ -314,6 +314,7 @@ export class RoomDurableObject {
     room.clock = createClock(this.module.clock.limitMs);
     this.settleClock(now);
     this.announce('开始了，计时开始。', now);
+    this.announceNote(this.module.openingNote(room.game), now);
     this.sync(now);
   }
 
@@ -327,6 +328,7 @@ export class RoomDurableObject {
     }
     room.game = outcome.state;
     outcome.events.forEach((event) => this.announce(event, now));
+    this.announceNote(outcome.note, now);
     this.finishIfOver(room);
     this.sync(now);
   }
@@ -571,11 +573,12 @@ export class RoomDurableObject {
   }
 
   /** 房间自己说的话。人在聊天里看到，agent 在下一次回答里收到。`except` 自己做的事不用再告诉它。 */
-  private announce(text: string, now: number, except?: AgentSeat): void {
-    this.post({ kind: 'system', seatId: null, name: '', text }, now);
+  private announce(text: string, now: number, except?: AgentSeat, kind: 'system' | 'note' = 'system'): void {
+    this.post({ kind, seatId: null, name: '', text }, now);
     for (const agent of this.agents) {
       if (agent !== except && agent.hasJoined) {
-        agent.hear('event', '', text);
+        // 让它分得清哪句是故事，不会拿去解谜。
+        agent.hear('event', '', kind === 'note' ? `值班日志（故事，不是线索）：${text}` : text);
         // 房间里有了动静，它可以说一句。
         agent.allowReplies(Math.max(agent.replies, 1));
       }
@@ -586,8 +589,14 @@ export class RoomDurableObject {
     this.wakeWaiters();
   }
 
+  private announceNote(text: string | null | undefined, now: number): void {
+    if (text) {
+      this.announce(text, now, undefined, 'note');
+    }
+  }
+
   private isChatFull(): boolean {
-    return this.messages.filter((message) => message.kind !== 'system').length >= CHAT.maxMessages;
+    return this.messages.filter(({ kind }) => kind === 'person' || kind === 'agent').length >= CHAT.maxMessages;
   }
 
   private post(message: Omit<ChatMessage, 'id' | 'at'>, now: number): void {

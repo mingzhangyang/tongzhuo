@@ -4,13 +4,19 @@ import {
   MAX_FREQUENCY,
   MECHANISMS,
   MIN_FREQUENCY,
+  SEALS,
+  STORY_COUNT,
   formatFrequency,
   type FoghornAction,
   type FoghornView,
+  type MechanismId,
 } from '../../../shared/foghorn';
-import { h } from '../../dom';
+import { copyButton, h, svg } from '../../dom';
 import { harborScene } from '../../harbor';
-import { emblemArt, lampArt, leverArt } from './art';
+import { lampTone, play } from '../../sound';
+import { beaconArt, chartPaper, emblemArt, lampArt, leverArt, mechanismIcon, sealArt } from './art';
+import './board.css';
+import { beaconsFor, bestScore, collectStory, countBeacons, formatUsed, logbook, rankTitle, recordWin, reportText } from './rating';
 import { describeRhythm, flashSteps } from './rhythm';
 
 /** 发出去了就返回 true。 */
@@ -19,7 +25,7 @@ type Act = (action: FoghornAction) => boolean;
 const CODE_LENGTH = 4;
 const LOSS_TEXT: Record<string, string> = { strikes: '按错太多次，警报响了，门锁死了。', time: '时间到了，雾把信号站吞没了。' };
 
-/** 信号站里的画面：三个机关，一次看一个。 */
+/** 信号站里的画面：几个机关，一次看一个。 */
 export class FoghornBoard {
   readonly element = h('div', { class: 'board' });
   private readonly tabs = h('div', { class: 'mechanisms', role: 'group', 'aria-label': '机关' });
@@ -29,7 +35,8 @@ export class FoghornBoard {
   /** 正看着哪个机关。解开的可以翻回去看。 */
   private shown = 0;
   private drawn = '';
-  private selectedLever: number | null = null;
+  /** 选中了哪根拉杆或哪枚铜章，还没动手。 */
+  private selected: number | null = null;
   private frequency = Math.round((MIN_FREQUENCY + MAX_FREQUENCY) / 2);
   private code = '';
   private flashTimer = 0;
@@ -55,16 +62,42 @@ export class FoghornBoard {
       this.drawn = '';
     }
     if (!before || before.stage !== view.stage) {
-      this.shown = Math.min(view.stage, MECHANISMS.length - 1);
+      this.shown = Math.min(view.stage, view.mechanisms.length - 1);
     }
     if (before && before.turn !== view.turn) {
-      this.selectedLever = null;
+      this.selected = null;
       this.code = '';
     }
-    if (before && view.strikes > before.strikes) {
+    this.draw();
+    if (before && before !== view) {
+      this.react(before, view, room);
+    }
+  }
+
+  /** 局面变了，让人听得到、看得到。 */
+  private react(before: FoghornView, view: FoghornView, room: RoomView): void {
+    const done = ({ levers, chart }: FoghornView) => levers.pulled.length + (chart?.pressed.length ?? 0);
+    if (view.strikes > before.strikes) {
       this.shake();
     }
-    this.draw();
+    if (room.result && !before.answers) {
+      play(room.result.won ? 'win' : 'lose');
+    } else if (view.strikes > before.strikes) {
+      play('wrong');
+    } else if (view.stage > before.stage) {
+      play('solved');
+      this.stamp(MECHANISMS[view.mechanisms[before.stage]]);
+    } else if (done(view) > done(before)) {
+      play('right');
+      this.panel.querySelector('.is-latest')?.classList.add('is-moving');
+    }
+  }
+
+  /** 盖一个「解开了」的章，过一会儿自己消失，不挡手。 */
+  private stamp(name: string): void {
+    const stamp = h('p', { class: 'stamp', 'aria-hidden': 'true' }, h('span', {}, name), '解开了');
+    this.element.append(stamp);
+    window.setTimeout(() => stamp.remove(), 1_700);
   }
 
   private draw(): void {
@@ -74,18 +107,25 @@ export class FoghornBoard {
       return;
     }
     this.drawn = key;
+    // 换了机关才整块进场。同一个机关里动一下，只该动那一下。
+    const scene = this.room.phase === 'over' ? 'ending' : this.view.mechanisms[this.shown];
+    this.panel.classList.toggle('is-entering', this.panel.dataset.scene !== scene);
+    this.panel.dataset.scene = scene;
     clearTimeout(this.flashTimer);
     this.drawTabs(this.view);
     if (this.room.phase === 'over') {
       this.panel.replaceChildren(this.ending(this.room, this.view));
       return;
     }
-    const isCurrent = this.shown === this.view.stage;
-    this.panel.replaceChildren([
-      () => this.levers(this.view!, isCurrent),
-      () => this.lamp(this.view!, isCurrent),
-      () => this.safe(this.view!),
-    ][this.shown]());
+    const { view } = this;
+    const isCurrent = this.shown === view.stage;
+    const panels: Record<MechanismId, () => HTMLElement> = {
+      levers: () => this.levers(view, isCurrent),
+      lamp: () => this.lamp(view, isCurrent),
+      chart: () => this.chart(view, isCurrent),
+      safe: () => this.safe(view),
+    };
+    this.panel.replaceChildren(panels[view.mechanisms[this.shown]]());
   }
 
   private perform(button: HTMLButtonElement, action: FoghornAction): void {
@@ -95,7 +135,7 @@ export class FoghornBoard {
 
   private drawTabs(view: FoghornView): void {
     this.tabs.hidden = this.room?.phase === 'over';
-    this.tabs.replaceChildren(...MECHANISMS.map((name, index) => {
+    this.tabs.replaceChildren(...view.mechanisms.map((id, index) => {
       const isSolved = index < view.stage;
       return h('button', {
         type: 'button',
@@ -103,10 +143,11 @@ export class FoghornBoard {
         disabled: index > view.stage,
         'aria-pressed': index === this.shown ? 'true' : 'false',
         onclick: () => {
+          play('select');
           this.shown = index;
           this.draw();
         },
-      }, name, h('span', { class: 'mechanism-state' }, isSolved ? '已解开' : index === view.stage ? '正在解' : '锁着'));
+      }, mechanismIcon(id), h('span', { class: 'mechanism-name' }, MECHANISMS[id]), h('span', { class: 'mechanism-state' }, isSolved ? '已解开' : index === view.stage ? '正在解' : '锁着'));
     }));
   }
 
@@ -120,27 +161,29 @@ export class FoghornBoard {
       const name = LEVER_COLORS[color];
       return h('button', {
         type: 'button',
-        class: `lever lever-${color} ${order >= 0 ? 'is-pulled' : ''}`,
+        class: `lever lever-${color} ${doneClass('is-pulled', order, pulled.length)}`,
         disabled: !isCurrent || order >= 0,
         'aria-label': `${name}色拉杆${order >= 0 ? `，第 ${order + 1} 个拉下` : ''}`,
         onclick: () => select(index),
       }, leverArt(), h('span', { class: 'lever-name' }, name), h('span', { class: 'lever-order' }, order >= 0 ? `第 ${order + 1} 根` : ''));
     });
     const select = (index: number) => {
-      this.selectedLever = index;
+      this.selected = index;
+      play('select');
       levers.forEach((lever, i) => lever.setAttribute('aria-pressed', String(i === index)));
       pull.disabled = false;
       pull.textContent = `拉下${LEVER_COLORS[colors[index]]}色拉杆`;
     };
     pull.addEventListener('click', () => {
-      if (this.selectedLever !== null) {
-        this.perform(pull, { type: 'pull-lever', turn: view.turn, index: this.selectedLever });
+      if (this.selected !== null) {
+        play('clunk');
+        this.perform(pull, { type: 'pull-lever', turn: view.turn, index: this.selected });
       }
     });
     return h('div', { class: 'console' },
-      h('div', { class: 'window', 'aria-hidden': 'true' }, harborScene()),
+      h('div', { class: 'window', 'aria-hidden': 'true' }, harborScene('window')),
       h('div', { class: 'plaque', role: 'img', 'aria-label': `铭牌上的数字是 ${plaque}` }, h('span', {}, String(plaque))),
-      h('div', { class: 'lever-row' }, ...levers),
+      h('div', { class: 'lever-row plate' }, ...levers),
       isCurrent && pull);
   }
 
@@ -153,7 +196,7 @@ export class FoghornBoard {
     art.setAttribute('aria-label', `屋顶的信号灯在闪：${describeRhythm(lamp.pattern)}`);
     this.flash(art, lamp.pattern);
     if (!isCurrent) {
-      return h('div', { class: 'lamp' }, art, h('p', { class: 'readout' }, `旋钮停在 ${formatFrequency(lamp.tuned!)}`));
+      return h('div', { class: 'lamp' }, art, h('p', { class: 'readout is-fixed' }, `旋钮停在 ${formatFrequency(lamp.tuned!)}`));
     }
 
     const readout = h('output', { class: 'readout', for: 'tuner' });
@@ -166,20 +209,28 @@ export class FoghornBoard {
       tuner.setAttribute('aria-valuetext', formatFrequency(this.frequency));
       readout.textContent = formatFrequency(this.frequency);
     };
-    tuner.addEventListener('input', () => set(Number(tuner.value)));
+    const turn = (value: number) => {
+      play('tick');
+      set(value);
+    };
+    tuner.addEventListener('input', () => turn(Number(tuner.value)));
     set(this.frequency);
     const step = (label: string, delta: number, name: string) =>
-      holdButton(h('button', { type: 'button', class: 'button step', 'aria-label': name }, label), () => set(this.frequency + delta));
+      holdButton(h('button', { type: 'button', class: 'button step', 'aria-label': name }, label), () => turn(this.frequency + delta));
 
     return h('div', { class: 'lamp' },
       art,
       h('div', { class: 'tuner' },
         readout,
-        h('div', { class: 'tuner-row' }, step('−', -1, '调低一点'), tuner, step('+', 1, '调高一点')),
+        h('div', { class: 'tuner-row' },
+          step('−', -1, '调低一点'),
+          h('div', { class: 'dial' }, dialScale(), tuner),
+          step('+', 1, '调高一点')),
         h('button', {
           type: 'button',
           class: 'button button-primary act',
           onclick: (event: Event) => {
+            play('clunk');
             this.perform(event.currentTarget as HTMLButtonElement, { type: 'tune', turn: view.turn, frequency: this.frequency });
           },
         }, '就停在这个频率')));
@@ -191,9 +242,44 @@ export class FoghornBoard {
     const next = () => {
       index = (index + 1) % steps.length;
       art.classList.toggle('is-lit', steps[index].isOn);
+      if (steps[index].isOn) {
+        lampTone(steps[index].ms);
+      }
       this.flashTimer = window.setTimeout(next, steps[index].ms);
     };
     this.flashTimer = window.setTimeout(next, 700);
+  }
+
+  // ---- 海图桌 ----
+
+  private chart(view: FoghornView, isCurrent: boolean): HTMLElement {
+    const { seals, pressed } = view.chart!;
+    const press = h('button', { type: 'button', class: 'button button-primary act', disabled: true }, '先点一枚铜章');
+    const buttons = seals.map((seal, index) => {
+      const order = pressed.indexOf(index);
+      return h('button', {
+        type: 'button',
+        class: `seal ${doneClass('is-pressed', order, pressed.length)}`,
+        disabled: !isCurrent || order >= 0,
+        'aria-label': `铜章：${SEALS[seal]}${order >= 0 ? `，第 ${order + 1} 个按下` : ''}`,
+        onclick: () => {
+          play('select');
+          this.selected = index;
+          buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
+          press.disabled = false;
+          press.textContent = '按下这枚铜章';
+        },
+      }, sealArt(seal), order >= 0 && h('span', { class: 'seal-order' }, String(order + 1)));
+    });
+    press.addEventListener('click', () => {
+      if (this.selected !== null) {
+        play('clunk');
+        this.perform(press, { type: 'press-seal', turn: view.turn, index: this.selected });
+      }
+    });
+    return h('div', { class: 'chart' },
+      h('div', { class: 'chart-table' }, chartPaper(), h('div', { class: 'seal-grid' }, ...buttons)),
+      isCurrent && press);
   }
 
   // ---- 保险柜 ----
@@ -202,26 +288,29 @@ export class FoghornBoard {
     const slots = h('div', { class: 'code', role: 'status' });
     const open = h('button', { type: 'button', class: 'button button-primary act' }, '转动把手');
     const show = () => {
-      slots.replaceChildren(...Array.from({ length: CODE_LENGTH }, (_, i) => h('span', {}, this.code[i] ?? '')));
+      slots.replaceChildren(...Array.from({ length: CODE_LENGTH }, (_, i) =>
+        h('span', { class: i === this.code.length ? 'is-next' : '' }, this.code[i] ?? '')));
       slots.setAttribute('aria-label', this.code ? `已输入 ${this.code}` : '还没输入密码');
       open.disabled = this.code.length < CODE_LENGTH;
     };
     const key = (label: string, press: () => void, name = label) => h('button', {
       type: 'button',
-      class: 'key',
+      class: `key ${/\d/.test(label) ? '' : 'key-word'}`,
       'aria-label': name,
       onclick: () => {
+        play('tick');
         press();
         show();
       },
     }, label);
     const digit = (value: string) => key(value, () => { this.code = (this.code + value).slice(0, CODE_LENGTH); });
     open.addEventListener('click', () => {
+      play('clunk');
       this.perform(open, { type: 'enter-code', turn: view.turn, code: this.code });
     });
     show();
     return h('div', { class: 'safe' },
-      h('div', { class: 'safe-door' }, emblemArt(view.safe!.emblem), slots),
+      h('div', { class: 'safe-door plate' }, h('div', { class: 'medallion' }, emblemArt(view.safe!.emblem)), slots),
       h('div', { class: 'keypad' },
         ...['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(digit),
         key('清空', () => { this.code = ''; }),
@@ -234,19 +323,39 @@ export class FoghornBoard {
 
   private ending(room: RoomView, view: FoghornView): HTMLElement {
     const isWon = room.result?.won ?? false;
-    const used = Math.round((room.clock.limitMs - room.clock.leftMs) / 1_000);
-    const { levers, frequency, code } = view.answers!;
-    const minutes = Math.floor(used / 60);
+    const score = { usedMs: room.clock.limitMs - room.clock.leftMs, strikes: view.strikes };
+    const isRecord = isWon && recordWin(score);
+    const best = bestScore();
+    if (view.story) {
+      collectStory(view.story);
+    }
+    const partner = room.seats.find((seat) => seat.kind === 'agent')?.name ?? 'agent';
+    const { levers, frequency, seals, code } = view.answers!;
+    const fact = (name: string, ...value: (string | HTMLElement)[]) => [h('dt', {}, name), h('dd', {}, ...value)];
     return h('div', { class: `ending ${isWon ? 'is-won' : 'is-lost'}` },
-      h('div', { class: 'window', 'aria-hidden': 'true' }, harborScene()),
+      h('div', { class: 'window', 'aria-hidden': 'true' }, harborScene('window', isWon ? 'clear' : 'lost')),
+      h('p', { class: 'ending-rank' }, rankTitle(countBeacons(isWon, score))),
       h('h2', { tabindex: '-1' }, isWon ? '你们出来了！' : '这次没能出来'),
       h('p', {}, isWon ? '保险柜里是大门的钥匙，雾也散了。' : LOSS_TEXT[room.result?.reason ?? ''] ?? ''),
+      h('ul', { class: 'beacons' }, ...beaconsFor(isWon, score).map(({ label, isLit }) =>
+        h('li', { class: `beacon ${isLit ? 'is-lit' : ''}`, 'aria-label': `${label}：${isLit ? '点亮了' : '没点亮'}` }, beaconArt(), h('span', {}, label)))),
+      view.story && h('div', { class: 'paper story-end' },
+        h('p', { class: 'paper-title' }, `读完了《${view.story.title}》`),
+        h('p', { class: 'story-count' }, `收进首页的日志架，${logbook().length} / ${STORY_COUNT} 本`)),
       h('dl', { class: 'summary' },
-        h('dt', {}, '用时'), h('dd', {}, `${minutes ? `${minutes} 分 ` : ''}${used % 60} 秒`),
-        h('dt', {}, '按错'), h('dd', {}, `${view.strikes} 次`),
-        h('dt', {}, '答案'), h('dd', {}, `先拉${LEVER_COLORS[levers[0]]}色，再拉${LEVER_COLORS[levers[1]]}色；频率 ${formatFrequency(frequency)}；密码 ${code}`)),
-      h('button', { type: 'button', class: 'button button-primary', onclick: () => this.playAgain() }, '再来一局'),
-      h('p', { class: 'hint' }, '新的一局会换说明书，也要用新的邀请码。'));
+        ...fact('用时', formatUsed(score.usedMs), isRecord ? h('span', { class: 'record' }, '新纪录') : ''),
+        ...(best && !isRecord ? fact('最好', `${formatUsed(best.usedMs)}，按错 ${best.strikes} 次`) : []),
+        ...fact('按错', `${view.strikes} 次`),
+        ...fact('答案', [
+          `先拉${LEVER_COLORS[levers[0]]}色，再拉${LEVER_COLORS[levers[1]]}色`,
+          `频率 ${formatFrequency(frequency)}`,
+          ...(seals.length > 0 ? [seals.map((seal) => SEALS[seal]).join(' → ')] : []),
+          `密码 ${code}`,
+        ].join('；'))),
+      h('div', { class: 'ending-actions' },
+        h('button', { type: 'button', class: 'button button-primary', onclick: () => this.playAgain() }, '再来一局'),
+        copyButton('复制战报', () => reportText(isWon, score, partner, view.story))),
+      h('p', { class: 'hint' }, '新的一局会换说明书和日志，也要用新的邀请码。'));
   }
 
   private shake(): void {
@@ -255,6 +364,27 @@ export class FoghornBoard {
     void this.panel.offsetWidth;
     this.panel.classList.add('is-wrong');
   }
+}
+
+/** 拉过、按过的样子。最后动的那个另外标出来，好让它动给人看。 */
+function doneClass(name: string, order: number, count: number): string {
+  if (order < 0) {
+    return '';
+  }
+  return order === count - 1 ? `${name} is-latest` : name;
+}
+
+/** 收音机上的刻度。指针就是滑块自己，所以刻度两头由 CSS 让出半个滑块。 */
+function dialScale(): HTMLElement {
+  const span = MAX_FREQUENCY - MIN_FREQUENCY;
+  const marks = Array.from({ length: span + 1 }, (_, i) => `M${i} 20v${i % 10 === 0 ? -16 : i % 5 === 0 ? -10 : -6}`).join('');
+  const labels = Array.from({ length: 10 }, (_, i) => {
+    const label = h('span', {}, ((MIN_FREQUENCY + i * 10) / 100).toFixed(1));
+    label.style.left = `${((i * 10) / span) * 100}%`;
+    return label;
+  });
+  return h('div', { class: 'dial-scale', 'aria-hidden': 'true' }, ...labels,
+    svg(`<svg viewBox="0 0 ${span} 20" preserveAspectRatio="none"><path d="${marks}" stroke="currentColor" vector-effect="non-scaling-stroke" fill="none"/></svg>`));
 }
 
 /** 按住会一直动的按钮。 */

@@ -36,7 +36,8 @@ export interface RoomView {
 export interface ChatMessage {
   /** 从 1 开始，一条加一。 */
   id: number;
-  kind: 'person' | 'agent' | 'system';
+  /** system 是房间里发生的事，note 是翻到的一页故事。 */
+  kind: 'person' | 'agent' | 'system' | 'note';
   seatId: string | null;
   name: string;
   text: string;
