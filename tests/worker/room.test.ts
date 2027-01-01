@@ -437,6 +437,99 @@ describe('聊天', () => {
   });
 });
 
+describe('正等着消息时', () => {
+  /** 开始等，并记下有没有回来。 */
+  const startWaiting = (test: TestRoom, code: string, op: 'wait' | 'say' = 'wait') => {
+    const call = { isBack: false, answer: test.agent(code, op, op === 'say' ? { text: '看到什么了？' } : {}) };
+    void call.answer.then(() => { call.isBack = true; });
+    return call;
+  };
+  const startAndCatchUp = async () => {
+    const test = await TestRoom.open();
+    const { browser, code } = await test.start();
+    await test.agent(code, 'wait');
+    return { test, browser, code };
+  };
+
+  it('邀请码换了，马上告诉它码不能用了', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await test.advance(SECOND);
+    expect(call.isBack).toBe(false);
+    await browser.send({ type: 'replace-agent' });
+    await settle();
+    expect(await call.answer).toEqual({ error: 'invalid-code' });
+  });
+
+  it('自己在另一个调用里离座，马上回来', async () => {
+    const { test, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await settle();
+    await test.agent(code, 'leave');
+    await settle();
+    expect(await call.answer).toEqual({ error: 'not-joined' });
+  });
+
+  it('这局输了，马上知道', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    for (let strikes = 1; strikes <= ROUND.maxStrikes; strikes += 1) {
+      const call = startWaiting(test, code);
+      await settle();
+      await mistake(test, browser);
+      await settle();
+      expect(call.isBack).toBe(true);
+      expect((await call.answer).state).toMatchObject({ phase: strikes === ROUND.maxStrikes ? 'over' : 'playing', strikes });
+    }
+  });
+
+  it('同时等两次，一句话只给一次，另一个接着等满', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const calls = [startWaiting(test, code), startWaiting(test, code)];
+    await test.advance(5 * SECOND);
+    await browser.send({ type: 'chat', text: '红的' });
+    await settle();
+    expect(calls.map(({ isBack }) => isBack)).toEqual([true, false]);
+    expect((await calls[0].answer).state).toMatchObject({ messages_for_you: ['红的'] });
+    await test.advance(20 * SECOND);
+    expect(calls[1].isBack).toBe(true);
+  });
+
+  it('连着来两句，一句也不漏', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code, 'say');
+    await test.advance(SECOND);
+    await browser.send({ type: 'chat', text: '第一句' });
+    await browser.send({ type: 'chat', text: '第二句' });
+    const first = (await call.answer).state!.messages_for_you as string[];
+    const later = (await test.agent(code, 'wait')).state!.messages_for_you as string[];
+    expect([...new Set([...first, ...later])]).toEqual(['第一句', '第二句']);
+  });
+
+  it('人断开不打断它，等满了能看到人不在', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await test.advance(5 * SECOND);
+    await test.disconnect(browser);
+    expect(call.isBack).toBe(false);
+    await test.advance(20 * SECOND);
+    expect((await call.answer).state).toMatchObject({ partner: { present: false } });
+  });
+
+  it('一直接着等，就一直算在场，计时不停；不等了才停表', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    for (let i = 0; i < 4; i += 1) {
+      const call = startWaiting(test, code);
+      await test.advance(AGENT.waitMs);
+      await call.answer;
+    }
+    expect(browser.view.clock.isRunning).toBe(true);
+    expect((await test.agent(code, 'state')).state).toMatchObject({ seconds_left: 800 });
+    await test.advance(10 * MINUTE);
+    expect(browser.view.clock.isRunning).toBe(false);
+    expect((await test.agent(code, 'state')).state).toMatchObject({ seconds_left: 755 });
+  });
+});
+
 describe('agent 离开', () => {
   it('离开后停表，同一个码能再坐下', async () => {
     const test = await TestRoom.open();
