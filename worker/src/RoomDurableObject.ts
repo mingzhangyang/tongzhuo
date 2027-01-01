@@ -85,7 +85,6 @@ export class RoomDurableObject {
   private messages: ChatMessage[] = [];
   private readonly sessions = new Map<WebSocket, Session>();
   private readonly limiters = new Map<WebSocket, Limiters>();
-  private readonly agentLimiters = new Map<string, SlidingWindowRateLimiter>();
   /** 正等着消息的 agent 调用。有了回答就拿掉。 */
   private readonly waits = new Map<WebSocket, AgentWait>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -480,7 +479,7 @@ export class RoomDurableObject {
     if (!agent || !room) {
       return { error: 'invalid-code' };
     }
-    if (isNewCall && !this.agentLimiter(agent.id).allow(now)) {
+    if (isNewCall && !agent.allowCall(now)) {
       return { error: 'rate-limited' };
     }
 
@@ -588,15 +587,6 @@ export class RoomDurableObject {
 
   private findAgent(secret: unknown): AgentSeat | null {
     return typeof secret === 'string' ? this.agents.find((seat) => seat.matches(secret)) ?? null : null;
-  }
-
-  private agentLimiter(id: string): SlidingWindowRateLimiter {
-    let limiter = this.agentLimiters.get(id);
-    if (!limiter) {
-      limiter = new SlidingWindowRateLimiter({ maxRequests: AGENT.maxCallsPerMinute, windowMs: 60_000 });
-      this.agentLimiters.set(id, limiter);
-    }
-    return limiter;
   }
 
   // ---- 计时、聊天和存盘 ----

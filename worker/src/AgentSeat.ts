@@ -1,6 +1,7 @@
 import { isAgentSecret } from '../../shared/agentCode';
 import { AGENT, CHAT } from '../../shared/config';
 import { isObjectRecord, type AgentPresence } from '../../shared/protocol';
+import { SlidingWindowRateLimiter } from './rateLimiter';
 
 const DEFAULT_NAME = 'agent';
 const SECRET_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -26,6 +27,8 @@ interface AgentSeatState {
   name: string;
   joinedAt: number | null;
   lastSeenAt: number;
+  /** 最近一分钟里每次调用的时刻。存盘是因为房间一休眠就会忘，限速就不管用了。 */
+  calls?: number[];
   inbox: InboxItem[];
   /** 现在还能说几条。 */
   replies: number;
@@ -98,6 +101,12 @@ export class AgentSeat {
     this.state.name = normalizeName(name, DEFAULT_NAME);
     this.state.joinedAt ??= now;
     this.state.lastSeenAt = now;
+  }
+
+  /** 算上这一次，有没有超过每分钟的次数。 */
+  allowCall(now: number): boolean {
+    this.state.calls ??= [];
+    return new SlidingWindowRateLimiter({ maxRequests: AGENT.maxCallsPerMinute, windowMs: 60_000 }, this.state.calls).allow(now);
   }
 
   leave(): void {

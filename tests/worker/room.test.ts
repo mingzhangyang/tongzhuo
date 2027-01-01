@@ -425,6 +425,20 @@ describe('聊天', () => {
     expect((await test.agent(code, 'state')).error).toBeUndefined();
   });
 
+  it('房间休眠过，也记得 agent 这一分钟调用了几次', async () => {
+    const test = await TestRoom.open();
+    const { code } = await test.start();
+    for (let i = 0; i < AGENT.maxCallsPerMinute; i += 1) {
+      await test.agent(code, 'state');
+    }
+    await test.advance(15 * SECOND);
+    await test.restart(true);
+    expect((await test.agent(code, 'state')).error).toBe('rate-limited');
+    expect((await test.agent(code, 'wait')).error).toBe('rate-limited');
+    await test.advance(MINUTE);
+    expect((await test.agent(code, 'state')).error).toBeUndefined();
+  });
+
   it('坏掉的消息不理会，也不影响房间', async () => {
     const test = await TestRoom.open();
     const browser = await test.join();
