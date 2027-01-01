@@ -61,8 +61,8 @@ export function normalizeAgentText(input: unknown): string {
 
 /** 留给 agent 的座位。它通过 HTTP 来玩，没有常连接，所以靠它一直在调用来判断在不在。 */
 export class AgentSeat {
-  /** 正开着的「等消息」。等着的时候一定在。不存盘：重启后这些请求都断了。 */
-  private openWaits = 0;
+  /** 正开着的「等消息」最晚开到什么时候，没有就是 -Infinity。等着的时候一定在。不存盘，由房间按还开着的连接来定。 */
+  waitingUntil = -Infinity;
 
   private constructor(private readonly state: AgentSeatState) {}
 
@@ -108,19 +108,16 @@ export class AgentSeat {
     this.state.lastSeenAt = now;
   }
 
-  beginWait(): void {
-    this.openWaits += 1;
-  }
-
-  endWait(): void {
-    this.openWaits -= 1;
+  /** 到这个时刻为止都算有动静。 */
+  private get seenUntil(): number {
+    return Math.max(this.state.lastSeenAt, this.waitingUntil);
   }
 
   presence(now: number): AgentPresence {
     if (!this.hasJoined) {
       return 'absent';
     }
-    const idle = this.openWaits > 0 ? 0 : now - this.state.lastSeenAt;
+    const idle = now - this.seenUntil;
     return idle >= AGENT.awayAfterMs ? 'absent'
       : idle >= AGENT.quietAfterMs ? 'quiet'
         : idle >= AGENT.silentAfterMs ? 'silent'
@@ -129,18 +126,15 @@ export class AgentSeat {
 
   /** 如果它不再调用，到什么时候算没动静。 */
   activeUntil(): number {
-    if (!this.hasJoined) {
-      return -Infinity;
-    }
-    return this.openWaits > 0 ? Infinity : this.state.lastSeenAt + AGENT.silentAfterMs;
+    return this.hasJoined ? this.seenUntil + AGENT.silentAfterMs : -Infinity;
   }
 
   /** 如果它不再调用，在场状态下一次什么时候变。 */
   nextPresenceChange(now: number): number {
-    if (!this.hasJoined || this.openWaits > 0) {
+    if (!this.hasJoined) {
       return Infinity;
     }
-    const changes = [AGENT.silentAfterMs, AGENT.quietAfterMs, AGENT.awayAfterMs].map((ms) => this.state.lastSeenAt + ms);
+    const changes = [AGENT.silentAfterMs, AGENT.quietAfterMs, AGENT.awayAfterMs].map((ms) => this.seenUntil + ms);
     return changes.find((at) => at > now) ?? Infinity;
   }
 

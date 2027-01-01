@@ -13,6 +13,7 @@ import {
   type RoomView,
   type ServerMessage,
 } from '../../shared/protocol';
+import { AGENT_REQUEST_PATH, AGENT_WAIT_PATH, WAIT_IS_OVER } from './agentCall';
 import { AgentSeat, normalizeAgentText, normalizeName, sameSecret } from './AgentSeat';
 import type { Env } from './env';
 import type { GameModule } from './games/module';
@@ -22,12 +23,11 @@ import type { AgentRoomRequest, AgentRoomResponse } from './mcp';
 import { SlidingWindowRateLimiter } from './rateLimiter';
 import { advanceClock, createClock, isTimeUp, stopClock, timeLeft, type RoundClock } from './roundClock';
 
-/** Worker 转来的 agent 调用走这个路径。外面的请求到不了这里。 */
-export const AGENT_REQUEST_PATH = '/agent';
-
 const ROOM_KEY = 'room';
 const AGENTS_KEY = 'agents';
 const CHAT_PREFIX = 'chat:';
+/** 贴在 agent 的连接上，和浏览器的分开。 */
+const AGENT_TAG = 'agent';
 const MAX_PENDING_SOCKETS = 8;
 const MAX_FRAME_LENGTH = 8_192;
 const MAX_FRAMES_PER_TEN_SECONDS = 60;
@@ -52,6 +52,8 @@ interface RoomState {
   persons: PersonSeat[];
   /** 没有人说话时，agent 们已经连说了几条。 */
   agentRun: number;
+  /** 上次告诉页面的在场情况。变了才要再发。跟着存盘，免得每次休眠醒来都重发一遍。 */
+  shownPresence: string;
   expiresAt: number;
 }
 
@@ -59,6 +61,13 @@ interface Session {
   roomId: string;
   /** 入座后才有。 */
   seatId: string | null;
+}
+
+/** 替 agent 等消息的一条连接。内容写在连接上，房间休眠后醒来还认得。 */
+interface AgentWait {
+  secret: string;
+  /** 最晚等到什么时候。 */
+  until: number;
 }
 
 interface Limiters {
@@ -77,13 +86,12 @@ export class RoomDurableObject {
   private readonly sessions = new Map<WebSocket, Session>();
   private readonly limiters = new Map<WebSocket, Limiters>();
   private readonly agentLimiters = new Map<string, SlidingWindowRateLimiter>();
-  private readonly waiters = new Set<() => void>();
+  /** 正等着消息的 agent 调用。有了回答就拿掉。 */
+  private readonly waits = new Map<WebSocket, AgentWait>();
   private queue: Promise<unknown> = Promise.resolve();
   private saved = { room: '', agents: '' };
   private savedMessages = 0;
   private alarmAt: number | null = null;
-  /** 上次告诉页面的在场情况。变了才要再发。 */
-  private shownPresence = '';
 
   constructor(private readonly ctx: DurableObjectState, _env: Env) {
     void ctx.blockConcurrencyWhile(async () => {
@@ -94,11 +102,14 @@ export class RoomDurableObject {
       this.savedMessages = this.messages.length;
       this.saved = { room: JSON.stringify(this.room), agents: JSON.stringify(this.agents.map((seat) => seat.serialize())) };
       for (const ws of ctx.getWebSockets()) {
-        const session = ws.deserializeAttachment() as Session | null;
-        if (session) {
-          this.sessions.set(ws, session);
+        const attached = ws.deserializeAttachment() as Session | AgentWait | null;
+        if (attached && 'secret' in attached) {
+          this.waits.set(ws, attached);
+        } else if (attached) {
+          this.sessions.set(ws, attached);
         }
       }
+      this.updateWaiting();
       // 部署或崩溃会断开所有连接，却不会通知房间。
       const seated = new Set([...this.sessions.values()].map((session) => session.seatId));
       this.room?.persons.forEach((person) => {
@@ -116,7 +127,11 @@ export class RoomDurableObject {
       return Response.json(await this.handleAgentRequest(await request.json()));
     }
     const { 0: client, 1: server } = new WebSocketPair();
-    this.openSession(server, url.pathname.split('/').at(-1) ?? '');
+    if (url.pathname === AGENT_WAIT_PATH) {
+      this.openAgentCall(server);
+    } else {
+      this.openSession(server, url.pathname.split('/').at(-1) ?? '');
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -132,9 +147,18 @@ export class RoomDurableObject {
     this.sessions.set(ws, session);
   }
 
+  /** 接下 agent 的一次要等消息的调用。调用的内容跟着第一条消息来。 */
+  openAgentCall(ws: WebSocket): void {
+    this.ctx.acceptWebSocket(ws, [AGENT_TAG]);
+  }
+
   // ---- 浏览器发来的消息 ----
 
   webSocketMessage(ws: WebSocket, frame: string | ArrayBuffer): void {
+    if (this.ctx.getTags(ws).includes(AGENT_TAG)) {
+      void this.handleAgentFrame(ws, frame as string);
+      return;
+    }
     const session = this.sessions.get(ws);
     if (!session) {
       return;
@@ -212,6 +236,7 @@ export class RoomDurableObject {
       clock: createClock(DEFAULT_GAME.clock.limitMs),
       persons: [],
       agentRun: 0,
+      shownPresence: '',
       expiresAt: 0,
     };
     const { persons } = this.room;
@@ -268,7 +293,6 @@ export class RoomDurableObject {
         agent.allowReplies(Math.min(agent.replies + agentRepliesPerMessage, maxAgentRun));
       }
     }
-    this.wakeWaiters();
   }
 
   private handleInvite(ws: WebSocket, room: RoomState, person: PersonSeat, isNew: boolean, now: number): ErrorCode | void {
@@ -290,7 +314,6 @@ export class RoomDurableObject {
       }
       this.agents[index] = AgentSeat.reserve(current?.id ?? `a${index + 1}`, role.id, person.id, now);
       this.settleClock(now);
-      this.wakeWaiters();
       this.sync(now);
     }
     this.send(ws, { type: 'invite', code: formatAgentCode(room.roomId, this.agents[index].secret) });
@@ -342,6 +365,16 @@ export class RoomDurableObject {
   }
 
   private handleDisconnect(ws: WebSocket): void {
+    const wait = this.waits.get(ws);
+    if (wait) {
+      // agent 那头断了。还没给它的消息都留着，下次调用再给。
+      this.waits.delete(ws);
+      void this.run(async (now) => {
+        this.findAgent(wait.secret)?.touch(now);
+        this.updateWaiting();
+      });
+      return;
+    }
     const session = this.sessions.get(ws);
     this.forgetSocket(ws);
     if (session?.seatId) {
@@ -360,60 +393,87 @@ export class RoomDurableObject {
 
   // ---- agent 的调用 ----
 
-  /** Worker 的 MCP 服务转来的一次调用。 */
+  /** 一次不用等的调用。 */
   async handleAgentRequest(request: AgentRoomRequest): Promise<AgentRoomResponse> {
     if (!this.findAgent(request.secret)) {
       // 不进队列：那会给一个可能根本不存在的房间存东西。
       return { error: 'invalid-code' };
     }
-    if (request.op === 'wait') {
-      return this.waitForNews(request.secret, true);
-    }
-    const response = await this.run((now) => this.handleAgentCommand(request, now));
-    // 说完话接着等，省得它为等回答再调用一次。
-    return request.op === 'say' && request.wait !== false && !response.error
-      ? this.waitForNews(request.secret, false)
-      : response;
+    return this.run((now) => this.handleAgentCommand(request, now));
   }
 
-  private async waitForNews(secret: string, isNewCall: boolean): Promise<AgentRoomResponse> {
-    const deadline = Date.now() + AGENT.waitMs;
-    let waiting: AgentSeat | null = null;
+  /** 一次要等的调用：先来的是调用的内容，到点了再来一个 `WAIT_IS_OVER`。 */
+  private async handleAgentFrame(ws: WebSocket, frame: string): Promise<void> {
     try {
-      for (let isFirst = true; ; isFirst = false) {
-        const { response, isDone } = await this.run(async (now) => {
-          const agent = this.findAgent(secret);
-          const hasNews = agent?.hasNews() ?? false;
-          const answer = await this.handleAgentCommand({ op: 'state', secret }, now, isFirst && isNewCall);
-          if (!answer.error && agent && !waiting) {
-            waiting = agent;
-            agent.beginWait();
+      if (frame === WAIT_IS_OVER) {
+        await this.run(async (now) => {
+          const wait = this.waits.get(ws);
+          if (wait) {
+            wait.until = now;
           }
-          return { response: answer, isDone: !!answer.error || hasNews || this.room?.phase === 'over' };
         });
-        const remaining = deadline - Date.now();
-        if (isDone || remaining <= 0) {
-          return response;
-        }
-        await new Promise<void>((resolve) => {
-          const done = () => {
-            clearTimeout(timer);
-            this.waiters.delete(done);
-            resolve();
-          };
-          const timer = setTimeout(done, remaining);
-          this.waiters.add(done);
-        });
+        return;
       }
-    } finally {
-      if (waiting) {
-        // 放进队列里，之后定时器会按它不再等着来重新定。
-        await this.run(async () => (waiting as AgentSeat).endWait());
+      const request = JSON.parse(frame) as AgentRoomRequest;
+      const refusal = this.findAgent(request.secret)
+        ? await this.run((now) => this.startWaiting(ws, request, now))
+        : { error: 'invalid-code' };
+      if (refusal) {
+        this.answerCall(ws, refusal);
       }
+    } catch {
+      // 出错的原因 `run` 已经记下了。关掉连接，让 Worker 那头别再等。
+      this.dropSocket(ws, 1011, 'failed');
     }
   }
 
-  /** `isNewCall` 为 false 时是等着的调用又看了一眼，不计入限速。 */
+  /** 做完该做的事，然后让这条连接等着。不能等就返回原因。 */
+  private async startWaiting(ws: WebSocket, request: AgentRoomRequest, now: number): Promise<AgentRoomResponse | null> {
+    const response = await this.handleAgentCommand(request, now);
+    if (response.error) {
+      return response;
+    }
+    const wait: AgentWait = { secret: request.secret, until: now + AGENT.waitMs };
+    ws.serializeAttachment(wait);
+    this.waits.set(ws, wait);
+    this.updateWaiting();
+    return null;
+  }
+
+  /** 每做完一件事就看一遍：谁等到了消息，谁不用再等了。这样消息刚好在开始等的时候来，也不会漏。 */
+  private async finishWaits(now: number): Promise<[WebSocket, AgentRoomResponse][]> {
+    const answers: [WebSocket, AgentRoomResponse][] = [];
+    for (const [ws, { secret, until }] of this.waits) {
+      const agent = this.findAgent(secret);
+      if (agent?.hasJoined && !agent.hasNews() && this.room?.phase !== 'over' && now < until) {
+        continue;
+      }
+      this.waits.delete(ws);
+      this.updateWaiting();
+      answers.push([ws, await this.handleAgentCommand({ op: 'state', secret }, now, false)]);
+    }
+    return answers;
+  }
+
+  private answerCall(ws: WebSocket, response: AgentRoomResponse): void {
+    try {
+      // 连接关掉后可能还会留一会儿，别让休眠醒来的房间以为它还在等。
+      ws.serializeAttachment(null);
+      ws.send(JSON.stringify(response));
+      ws.close(1000);
+    } catch {
+      // 那头已经断了。
+    }
+  }
+
+  private updateWaiting(): void {
+    for (const agent of this.agents) {
+      const until = [...this.waits.values()].filter(({ secret }) => agent.matches(secret)).map((wait) => wait.until);
+      agent.waitingUntil = Math.max(-Infinity, ...until);
+    }
+  }
+
+  /** `isNewCall` 为 false 时是等着的调用有了结果，不再计入限速。 */
   private async handleAgentCommand(request: AgentRoomRequest, now: number, isNewCall = true): Promise<AgentRoomResponse> {
     const agent = this.findAgent(request.secret);
     const room = this.room;
@@ -456,6 +516,9 @@ export class RoomDurableObject {
         }
         return { ...(error && { error }), state: this.answerAgent(room, agent, now) };
       }
+      case 'wait':
+        // 同上，等到了再看。
+        return {};
       case 'leave':
         agent.leave();
         this.settleClock(now);
@@ -485,7 +548,6 @@ export class RoomDurableObject {
         other.hear('overheard', agent.name, text);
       }
     }
-    this.wakeWaiters();
     return undefined;
   }
 
@@ -537,10 +599,6 @@ export class RoomDurableObject {
     return limiter;
   }
 
-  private wakeWaiters(): void {
-    [...this.waiters].forEach((wake) => wake());
-  }
-
   // ---- 计时、聊天和存盘 ----
 
   private get module(): GameModule {
@@ -586,7 +644,6 @@ export class RoomDurableObject {
     if (this.room) {
       this.room.agentRun = Math.min(this.room.agentRun, this.module.chat.maxAgentRun - 1);
     }
-    this.wakeWaiters();
   }
 
   private announceNote(text: string | null | undefined, now: number): void {
@@ -615,14 +672,17 @@ export class RoomDurableObject {
     }
   }
 
-  /** 排队执行，一次一件。开始前先算计时，结束后存盘并重新定时。 */
+  /** 排队执行，一次一件。开始前先算计时，结束后回答等着的 agent、存盘并重新定时。 */
   private run<T>(command: (now: number) => Promise<T>): Promise<T> {
     const result = this.queue.then(async () => {
       const now = Date.now();
       this.settleClock(now);
       const value = await command(now);
+      const answers = await this.finishWaits(now);
       await this.save();
       await this.scheduleAlarm();
+      // 存好了才发，免得消息算作看过了，agent 却没收到。
+      answers.forEach(([ws, response]) => this.answerCall(ws, response));
       return value;
     });
     this.queue = result.catch((error: unknown) => {
@@ -697,17 +757,21 @@ export class RoomDurableObject {
   }
 
   private syncIfPresenceChanged(now: number): void {
-    if (this.presenceKey(now) !== this.shownPresence) {
+    if (this.presenceKey(now) !== this.room?.shownPresence) {
       this.sync(now);
     }
   }
 
   private sync(now: number): void {
-    this.shownPresence = this.presenceKey(now);
+    const { room } = this;
+    if (!room) {
+      return;
+    }
+    room.shownPresence = this.presenceKey(now);
     for (const [ws, session] of this.sessions) {
-      const person = this.room?.persons.find((seat) => seat.id === session.seatId);
-      if (this.room && person) {
-        this.send(ws, { type: 'room', room: this.viewFor(this.room, person, now) });
+      const person = room.persons.find((seat) => seat.id === session.seatId);
+      if (person) {
+        this.send(ws, { type: 'room', room: this.viewFor(room, person, now) });
       }
     }
   }

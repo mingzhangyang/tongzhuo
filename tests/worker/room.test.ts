@@ -528,6 +528,88 @@ describe('正等着消息时', () => {
     expect(browser.view.clock.isRunning).toBe(false);
     expect((await test.agent(code, 'state')).state).toMatchObject({ seconds_left: 755 });
   });
+
+  it('房间中途休眠，也照样等到消息', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await test.advance(12 * SECOND);
+    await test.restart(true);
+    await browser.send({ type: 'chat', text: '红的' });
+    await settle();
+    expect((await call.answer).state).toMatchObject({ messages_for_you: ['红的'] });
+    expect(test.agentCalls.at(-1)!.socket.sent).toHaveLength(1);
+  });
+
+  it('房间中途休眠，也照样到点回来，一直算在场', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const sentBefore = browser.received.length;
+    for (let i = 0; i < 4; i += 1) {
+      const call = startWaiting(test, code);
+      await test.advance(12 * SECOND);
+      await test.restart(true);
+      await test.advance(AGENT.waitMs - 12 * SECOND - 1);
+      expect(call.isBack).toBe(false);
+      await test.advance(1);
+      expect(call.isBack).toBe(true);
+    }
+    expect(browser.view.clock.isRunning).toBe(true);
+    expect((await test.agent(code, 'state')).state).toMatchObject({ seconds_left: 800 });
+    // 什么都没变，页面不该收到东西。
+    expect(browser.received).toHaveLength(sentBefore);
+  });
+
+  it('已经回答过的调用，休眠醒来后不会又当成在等', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await browser.send({ type: 'chat', text: '第一句' });
+    await call.answer;
+    await test.restart(true);
+    await test.say(code, '好');
+    await mistake(test, browser);
+    expect((await test.agent(code, 'wait')).state).toMatchObject({ room_events: [expect.any(String)], strikes: 1 });
+    expect(test.agentCalls.at(-2)!.socket.sent).toHaveLength(1);
+  });
+
+  it('agent 那头断了，消息留给下一次调用，之后没动静就停表', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    // agent 都不在了，这次调用最后怎样没人看。
+    test.agent(code, 'wait').catch(() => undefined);
+    await test.advance(10 * SECOND);
+    await test.agentCalls.at(-1)!.hangUp();
+    await mistake(test, browser);
+    await test.advance(AGENT.silentAfterMs - SECOND);
+    expect(browser.view.clock.isRunning).toBe(true);
+    await test.advance(SECOND);
+    expect(browser.view.clock.isRunning).toBe(false);
+    expect((await test.agent(code, 'wait')).state).toMatchObject({ room_events: [expect.any(String)], strikes: 1 });
+  });
+
+  it('正好在部署，就马上出错，不会一直挂着；之后接着玩', async () => {
+    const { test, code } = await startAndCatchUp();
+    const failed = expect(test.agent(code, 'wait')).rejects.toThrow('closed');
+    await test.advance(SECOND);
+    await test.restart();
+    await failed;
+    expect((await test.agent(code, 'state')).state).toMatchObject({ phase: 'playing', partner: { present: false } });
+  });
+
+  it('房间到点了也不回答，最多再等 10 秒', async () => {
+    const { test, code } = await startAndCatchUp();
+    const failed = expect(test.agent(code, 'wait')).rejects.toThrow('did not answer');
+    await settle();
+    test.room.webSocketMessage = () => undefined;
+    await vi.advanceTimersByTimeAsync(AGENT.waitMs + 10 * SECOND);
+    await failed;
+  });
+
+  it('玩家收到的消息不会发给 agent 的连接', async () => {
+    const { test, browser, code } = await startAndCatchUp();
+    const call = startWaiting(test, code);
+    await browser.send({ type: 'rename', name: '小红' });
+    expect(test.agentCalls.at(-1)!.socket.sent).toEqual([]);
+    await test.advance(AGENT.waitMs);
+    expect(call.isBack).toBe(true);
+  });
 });
 
 describe('agent 离开', () => {

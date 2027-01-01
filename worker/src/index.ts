@@ -1,7 +1,8 @@
 import { isValidRoomId } from '../../shared/roomId';
+import { callRoom } from './agentCall';
 import type { Env } from './env';
-import { MCP_PATH, handleMcpRequest, type AgentRoomResponse } from './mcp';
-import { AGENT_REQUEST_PATH, RoomDurableObject } from './RoomDurableObject';
+import { MCP_PATH, handleMcpRequest } from './mcp';
+import { RoomDurableObject } from './RoomDurableObject';
 import { isSameOrigin, withSecurityHeaders } from './security';
 
 function refuse(error: string, status: number): Response {
@@ -46,11 +47,7 @@ async function answer(request: Request, env: Env, url: URL): Promise<Response> {
       if (!(await env.AGENT_CALL_LIMIT.limit({ key: callerKey(request) })).success) {
         return { error: 'rate-limited' };
       }
-      const response = await env.ROOMS.get(env.ROOMS.idFromName(roomId)).fetch(`https://room${AGENT_REQUEST_PATH}`, {
-        method: 'POST',
-        body: JSON.stringify(agentRequest),
-      });
-      return response.json<AgentRoomResponse>();
+      return callRoom(env.ROOMS.get(env.ROOMS.idFromName(roomId)), agentRequest);
     });
   }
   if (roomIdFrom(url.pathname, '/r/')) {
