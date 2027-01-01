@@ -6,9 +6,9 @@ export interface SlidingWindowRateLimiterOptions {
 export class SlidingWindowRateLimiter {
   private readonly maxRequests: number;
   private readonly windowMs: number;
-  private readonly timestamps: number[] = [];
 
-  constructor({ maxRequests, windowMs }: SlidingWindowRateLimiterOptions) {
+  /** `timestamps` 是最近的调用，直接在里面改。要存盘的就自己传进来。 */
+  constructor({ maxRequests, windowMs }: SlidingWindowRateLimiterOptions, private readonly timestamps: number[] = []) {
     this.maxRequests = Math.max(1, Math.floor(maxRequests));
     this.windowMs = Math.max(1, Math.floor(windowMs));
   }

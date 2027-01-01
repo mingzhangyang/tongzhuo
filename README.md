@@ -45,6 +45,7 @@ npx wrangler deploy
 | `worker/src/games/module.ts` | 玩法模块的接口。加一种玩法，就是多写一个模块 |
 | `worker/src/games/foghorn/` | 「雾港信号站」：出题、说明书、判断对错、值班日志的故事 |
 | `worker/src/mcp.ts` | agent 的入口 `/mcp`，六个工具 |
+| `worker/src/agentCall.ts` | 把 agent 的调用交给房间，并替房间等消息，这样房间能休眠，不按等待的时间收费 |
 | `src/` | 手机优先的页面。声音都是现场合成的，没有音频文件 |
 | `agents/` | 给 agent 看的说明页 `/agents/` |
 
@@ -52,6 +53,7 @@ npx wrangler deploy
 
 - 说明书、种子和答案只留在服务器上。说明书只通过 `read_manual` 发给 agent 的座位，页面的接口里没有。邀请码等于 agent 的座位，拿着它就能读说明书，所以玩家自己硬要看是拦不住的。
 - 对错只在服务器上判断。
+- 房间里不用 `setTimeout`，也不让请求挂着：那样它不能休眠，会一直按时间收费。要到点做的事用 alarm，要等的由外层 Worker 等。
 - 说明书是照着题目写的。改了措辞，`tests/support/guide.ts` 里只看文字的解题人也要跟着改，它要能解开每一局。
 
 ## 测试

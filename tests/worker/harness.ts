@@ -3,6 +3,7 @@ import type { ChatMessage, RoomView, ServerMessage } from '../../shared/protocol
 import { parseAgentCode } from '../../shared/agentCode';
 import type { FoghornState } from '../../worker/src/games/foghorn';
 import type { AgentOp, AgentRoomRequest } from '../../worker/src/mcp';
+import { AGENT_WAIT_PATH, callRoom } from '../../worker/src/agentCall';
 import { RoomDurableObject } from '../../worker/src/RoomDurableObject';
 
 export const ROOM_ID = 'ROOM123456';
@@ -11,14 +12,17 @@ export const ROOM_ID = 'ROOM123456';
   constructor(readonly request: string, readonly response: string) {}
 };
 
-/** 房间这一头的连接，记下发给浏览器的每一条消息。 */
+/** 房间这一头的连接，记下发出去的每一条消息。 */
 class FakeSocket {
   readonly sent: string[] = [];
   closed: { code: number; reason: string } | null = null;
   private attachment: unknown = null;
 
-  send(data: string): void { this.sent.push(data); }
-  close(code: number, reason: string): void { this.closed = { code, reason }; }
+  /** `onSend`、`onClose` 是连接的另一头。浏览器那头不用，直接看 `sent`。 */
+  constructor(private readonly onSend?: (data: string) => void, private readonly onClose?: () => void) {}
+
+  send(data: string): void { this.sent.push(data); this.onSend?.(data); }
+  close(code: number, reason: string): void { this.closed = { code, reason }; this.onClose?.(); }
   serializeAttachment(value: unknown): void { this.attachment = structuredClone(value); }
   deserializeAttachment(): unknown { return this.attachment; }
 }
@@ -77,6 +81,10 @@ export class TestRoom {
   room!: RoomDurableObject;
   readonly storage = new FakeStorage();
   sockets: FakeSocket[] = [];
+  /** 每条连接的标签。agent 的连接靠它认出来。 */
+  private readonly tags = new Map<FakeSocket, string[]>();
+  /** agent 开过的每一次要等的调用。`hangUp` 是从 agent 那头断开。 */
+  readonly agentCalls: { socket: FakeSocket; hangUp: () => Promise<void> }[] = [];
 
   static async open(): Promise<TestRoom> {
     const test = new TestRoom();
@@ -87,12 +95,19 @@ export class TestRoom {
   /** 像部署后那样重新启动。`keepSockets` 是休眠后醒来，连接还在。 */
   async restart(keepSockets = false): Promise<void> {
     if (!keepSockets) {
-      this.sockets = [];
+      // agent 那头会发现连接断了；浏览器会自己重连。
+      this.sockets.splice(0).forEach((socket) => this.tags.has(socket) && socket.close(1006, ''));
     }
     let ready: Promise<unknown> = Promise.resolve();
     const ctx = {
       storage: this.storage,
-      acceptWebSocket: (ws: FakeSocket) => this.sockets.push(ws),
+      acceptWebSocket: (ws: FakeSocket, tags?: string[]) => {
+        this.sockets.push(ws);
+        if (tags) {
+          this.tags.set(ws, tags);
+        }
+      },
+      getTags: (ws: FakeSocket) => this.tags.get(ws) ?? [],
       getWebSockets: () => this.sockets,
       setWebSocketAutoResponse: () => undefined,
       blockConcurrencyWhile: (work: () => Promise<unknown>) => (ready = work()),
@@ -119,9 +134,37 @@ export class TestRoom {
     await settle();
   }
 
+  /** 和真的一样，由外层 Worker 的 `callRoom` 转给房间，等也在那里等。 */
   agent(code: string, op: AgentOp, rest: Partial<AgentRoomRequest> = {}) {
-    return this.room.handleAgentRequest({ op, secret: parseAgentCode(code)!.secret, ...rest });
+    return callRoom({ fetch: this.fetchRoom } as never, { op, secret: parseAgentCode(code)!.secret, ...rest });
   }
+
+  private readonly fetchRoom = async (url: string, init: { body?: string }) => {
+    if (new URL(url).pathname !== AGENT_WAIT_PATH) {
+      const response = await this.room.handleAgentRequest(JSON.parse(init.body!));
+      return { json: async () => structuredClone(response) };
+    }
+    const emit = new EventTarget();
+    const server = new FakeSocket(
+      (data) => emit.dispatchEvent(new MessageEvent('message', { data })),
+      () => emit.dispatchEvent(new Event('close')),
+    );
+    this.room.openAgentCall(server as unknown as WebSocket);
+    const hangUp = async () => {
+      this.sockets = this.sockets.filter((socket) => socket !== server);
+      this.room.webSocketClose(server as unknown as WebSocket);
+      await settle();
+    };
+    this.agentCalls.push({ socket: server, hangUp });
+    return {
+      webSocket: {
+        accept: () => undefined,
+        addEventListener: emit.addEventListener.bind(emit),
+        send: (data: string) => this.room.webSocketMessage(server as unknown as WebSocket, data),
+        close: () => undefined,
+      },
+    };
+  };
 
   /** 说一句，不等回答。 */
   say(code: string, text: string) {
