@@ -9,7 +9,7 @@ const CONTENT_SECURITY_POLICY = [
   "connect-src 'self' ws: wss:",
 ].join('; ');
 
-/** 浏览器会带上 Origin，MCP 客户端和脚本不带。带了就必须是本站的页面。 */
+/** 房间连接只给本站的页面用。浏览器都会带上 Origin，脚本不带。 */
 export function isSameOrigin(request: Request): boolean {
   const origin = request.headers.get('Origin');
   return origin === null || origin === new URL(request.url).origin;

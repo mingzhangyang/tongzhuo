@@ -257,6 +257,32 @@ test('声音能关掉，刷新后还记得；点一下短语就说出去', async
   expect((await agent.call('wait_for_message')).messages_for_you).toContainEqual(expect.stringContaining('再说一遍？'));
 });
 
+test('输入法用回车选字时不发出去，再按一次才发', async ({ page, baseURL }) => {
+  await openAtLamp(page, baseURL!);
+  const input = page.getByLabel('给 agent 的话');
+  const mine = page.locator('.message.is-person .message-text');
+  await input.fill('灯在闪');
+  // Safari 选字时的回车：isComposing 是 false，键码是 229。
+  await input.evaluate((element) => element.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }),
+  ));
+  await expect(input).toHaveValue('灯在闪');
+  await input.press('Enter');
+  await expect(input).toHaveValue('');
+  await expect(mine).toHaveText(['灯在闪']);
+});
+
+test('地址不对时说清楚，还能回首页', async ({ page }) => {
+  for (const path of ['/r/short', '/nowhere']) {
+    const response = await page.goto(path);
+    expect(response!.status()).toBe(404);
+    await expect(page.getByText('这个地址找不到')).toBeVisible();
+    await expect(page.locator('.harbor')).toBeVisible();
+  }
+  await page.getByRole('link', { name: '回首页' }).click();
+  await expect(page.getByRole('button', { name: '开一间房' })).toBeVisible();
+});
+
 test('手机横过来也能玩完一局', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 844, height: 390 });
   const agent = await openRoom(page, baseURL!);
@@ -323,7 +349,7 @@ test('按住加号会一直加，松手时不多跳一格', async ({ page, baseU
 });
 
 test('手机宽度下，每个页面都没有横向滚动', async ({ page }) => {
-  for (const path of ['/', `/r/${createRoomId()}`, '/agents/']) {
+  for (const path of ['/', `/r/${createRoomId()}`, '/agents/', '/r/short']) {
     await page.setViewportSize({ width: 320, height: 640 });
     await page.goto(path);
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
